@@ -266,3 +266,6 @@ __pycache__/
 /PCenter/Data/original
 /MultiAgentPathFinding2d/Data/original
 /FlexibleJobshopScheduling/Data/original
+
+# Local Testing results
+Results/

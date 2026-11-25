@@ -1,0 +1,91 @@
+# 本地测试脚本 npbench.py
+
+面向本 SDK 的本地批量测试工具，**仅依赖 Python 3.8+ 标准库**，用于在不提交评测的情况下
+复现官方 `testAll` 流程：编译 → 逐算例 × 逐次运行 → 解析 `run.log` → 按 ReadMe 评分思路汇总。
+
+## 快速开始
+
+```powershell
+# 在 SDK 根目录执行
+python tools/npbench.py list                 # 查看可测试的问题、算例数与总时间上限
+python tools/npbench.py bench MaxNumber      # 编译 + 按 Data/0.Baseline.txt 跑完所有算例
+python tools/npbench.py report MaxNumber     # 只解析已有日志, 不重新运行
+python tools/npbench.py clean MaxNumber      # 删除 exe / 日志目录
+```
+
+`bench MaxNumber` 的实际输出：
+
+```
+level  instance  runs  feasible  found  known  gap  score   ms
+-----  --------  ----  --------  -----  -----  ---  ------  --
+0      0n6.txt   5     5         6      6      0    1.0000  0
+1      1n8.txt   5     5         7      7      0    1.0000  0
+2      2n11.txt  5     5         6.11   6.11   0    1.0000  0
+
+算例 3 个(已测 3), 求得可行解 3 个, 总得分 3.0000 / 3 ...
+```
+
+## 命令与常用参数
+
+| 命令 | 作用 |
+| --- | --- |
+| `list` | 自动发现 SDK 中所有「有 `Src/` 且有 `Data/0.Baseline.txt`」的问题 |
+| `build` | 用 g++/clang++ 编译 `Src/` 下全部 `*.cpp *.cc *.c *.cxx`，产出 `<问题>/<exe>.exe` |
+| `run` | 载入 baseline，逐算例逐次运行单算例模式，汇总得分并输出 JSON/CSV |
+| `bench` | `build` + `run` |
+| `report` | 只重新解析 `Submission/<exe>/run.log`（例如拿到官方日志后离线复盘） |
+| `clean` | 清理编译产物与日志目录 |
+
+| 参数 | 说明 |
+| --- | --- |
+| `--exe NAME` | 可执行文件名（决定日志目录 `Submission/NAME/run.log`），默认取注册表 |
+| `--repeat N` / `--timeout S` | 覆盖 baseline 中的重复次数 / 时间上限，便于快速冒烟测试 |
+| `--filter 正则` / `--levels 0,2` | 只测部分算例 / 难度等级 |
+| `--seed N` | 固定基准随机种子（默认随机并打印），用于可复现实验 |
+| `--jobs N` | 并行算例进程数，默认 1（见下方注意事项） |
+| `--no-gate` | 关闭「某等级未达标则后续等级跳过」的门限（默认开启以复现官方行为） |
+| `--score-mode practical\|readme` | 得分公式选择，默认 `practical`（见下方说明） |
+| `--cxx/--std/--flags/--extra-src` | 编译器、标准、额外编译参数、额外源码目录 |
+| `--dry-run` | 只打印将执行的命令行 |
+
+输出文件：`Results/<问题>/<exe>-<时间戳>.json`（含每次运行的明细）与同名 `.csv`（按算例汇总）。
+
+## 行为说明（与 SDK 模板一致）
+
+- **单算例模式**：`<exe> <secTimeout> <seed> <instanceName> <bestKnown> < Data/<instanceName>`，
+  其 stdout 无输出，结果只写进 `Submission/<exe>/run.log`。
+- **日志列**：`算例名 \t 种子 \t 目标值 \t 用时(ms) \t 违约量...`；违约量全为 0 视为可行解。
+  于是脚本的运行状态（超时/异常退出/内存超限）通过进程返回码判定，目标值与用时以日志为准。
+- **门限模拟**：与官方 `testAll` 相同——某难度等级内「与已知最优持平」的次数不足
+  `minOptRun` 之和时，后续等级不再测试，报告中标记为「未测试」。
+- **日志清理**：每轮 `run` 前会把旧 `run.log` 备份为 `run.log.prev` 并清空，避免与历史记录混淆
+  （`--keep-log` 可保留追加）。
+
+### 两个需要留意的点
+
+1. **得分公式**：ReadMe 写作 $f=1-e^{-t r}$，但该式在 $r=0$（与最优持平）时得 0 分，与直觉相反，
+   疑为笔误。脚本默认采用常用形式 $f=e^{-t r}$（持平得 1 分，越差越接近 0），
+   如需严格按字面公式输出可用 `--score-mode readme`。
+2. **`--jobs > 1`**：多个进程同时以追加方式写同一个 `run.log`，Windows 下写入不保证原子性，
+   可能丢行（表现为某次运行查不到记录）。默认顺序执行即为规避该问题。
+
+## 扩展到其他问题
+
+脚本对问题只依赖三项约定：源文件在 `Src/`、算例列表在 `Data/0.Baseline.txt`、日志列位置固定。
+新增问题通常**无需改代码**，脚本会自动发现并使用默认配置（`sense="min"`，目标值在第 3 列）。
+若需调整，在 `PROBLEM_REGISTRY` 中登记即可：
+
+```python
+PROBLEM_REGISTRY = {
+    "MaxNumber":   ProblemConfig(exe="mn", sense="max"),
+    "GraphColoring": ProblemConfig(exe="gc", sense="min"),
+    # ...
+    "SomeNewProblem": ProblemConfig(exe="snp", sense="max", obj_col=2, time_col=3,
+                                    viol_cols=[4, 5], flags=["-march=native"]),
+}
+```
+
+- `sense`：目标方向，决定同一算例多次运行取哪个结果、以及是否「持平已知最优」；
+- `obj_col/time_col/viol_cols`：当日志列顺序与模板不同时调整；
+- `flags/std`：为该问题固定的编译选项；
+- 提交源码放在别处时，用 `build --extra-src <目录>` 一并编译（该目录也会加入 `-I`）。
