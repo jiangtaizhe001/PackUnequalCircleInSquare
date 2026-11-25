@@ -2,7 +2,7 @@
 
 只做参数解析，流程在 ``eval_common.run_quicktest()`` 里：
 
-    小数据 n=5..10 / 中等数据 n=50,52 / 大规模数据 n=90,100，
+    小数据 n=5,6,7 / 中等数据 n=50 / 大规模数据 n=100，
     时限与重复次数默认取 Data/0.Baseline.txt，
     结果写入 Test/quicktest_YYMMDDHHMM/{report.md,data.csv}（report 会与上次快速评测对比）。
 

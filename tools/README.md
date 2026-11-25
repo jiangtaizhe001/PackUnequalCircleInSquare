@@ -98,12 +98,14 @@ PROBLEM_REGISTRY = {
 
 | 脚本 | 用途 | 运行方式 |
 | --- | --- | --- |
-| `run_quicktest.py` | 快速评测：小数据 n=5..10、中等 n=50,52、大规模 n=90,100 | 前台，直接跑完 |
-| `run_fulltest.py` | 全量评测：按 `Data/0.Baseline.txt` 完整扫描 | 前台阻塞，后台由调用方挂 |
+| `run_quicktest.py` | 快速评测：n=5,6,7 / 50 / 100（10 算例，约 18 min） | 前台，直接跑完 |
+| `run_moretest.py` | 更多的评测：5≤n≤10 / 50,60,70 / 90,100（22 算例，约 43 min） | 前台，直接跑完 |
+| `run_fulltest.py` | 全量评测：按 `Data/0.Baseline.txt` 完整扫描（960 次，约 46 h） | 前台阻塞，后台由调用方挂 |
 
 ```powershell
-python tools/run_quicktest.py                      # 三个分类全跑（约 36 min）
+python tools/run_quicktest.py                      # 三个分类全跑（约 18 min）
 python tools/run_quicktest.py --categories small    # 只跑小数据
+python tools/run_moretest.py --categories medium    # 更多的评测，只跑中等数据
 python tools/run_fulltest.py --levels 0 --repeat 1 --timeout 2   # 冒烟
 
 # 全量评测挂后台（关闭终端/对话不影响）

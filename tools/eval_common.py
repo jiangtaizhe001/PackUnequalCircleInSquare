@@ -19,8 +19,10 @@ detached processes nor keeps state files.
 from __future__ import annotations
 
 import csv
+import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -29,10 +31,15 @@ ROOT = TOOLS_DIR.parent
 DEFAULT_PROBLEM = "PackUnequalCircleInSquare"
 TEST_DIR = ROOT / "Test"
 
+# quick / more profile grouping, see the tables in docs/testinfo.md
+QUICK_GROUP_SIZES = {"small": (5, 6, 7), "medium": (50,), "large": (100,)}
+MORE_GROUP_SIZES = {"small": (5, 6, 7, 8, 9, 10), "medium": (50, 60, 70),
+                    "large": (90, 100)}
+
 DATA_COLUMNS = ["level", "category", "instance", "runs", "feasible_runs",
                 "known_best", "found", "gap", "relative_gap", "score", "avg_ms", "errors"]
 
-KIND_TITLE = {"quicktest": "快速评测", "fulltest": "全量评测"}
+KIND_TITLE = {"quicktest": "快速评测", "moretest": "更多评测", "fulltest": "全量评测"}
 
 
 # --------------------------------------------------------------------------- npbench
@@ -73,16 +80,14 @@ def parse_instance_size(name: str) -> Optional[int]:
     return int(digits) if digits else None
 
 
-def category_of(circle_num: Optional[int]) -> str:
-    """Quick-profile category of an instance size (docs/testinfo.md)."""
+def category_of(circle_num: Optional[int],
+                groups: Optional[Dict[str, Sequence[int]]] = None) -> str:
+    """Category of an instance size for one of the grouped profiles."""
     if circle_num is None:
         return ""
-    if 5 <= circle_num <= 10:
-        return "small"
-    if circle_num in (50, 52):
-        return "medium"
-    if circle_num in (90, 100):
-        return "large"
+    for name, sizes in (groups or QUICK_GROUP_SIZES).items():
+        if circle_num in sizes:
+            return name
     return ""
 
 
@@ -351,7 +356,8 @@ def render_report(kind: str, stamp: str, meta: Dict, rows: Sequence[Dict],
 
 # --------------------------------------------------------------------------- run flows
 
-QUICK_CATEGORIES = ["small", "medium", "large"]
+QUICK_CATEGORIES = list(QUICK_GROUP_SIZES)
+MORE_CATEGORIES = list(MORE_GROUP_SIZES)
 
 
 def _build(problem_dir, cfg, nb, skip_build: bool, dry_run: bool) -> None:
@@ -388,27 +394,22 @@ def _finish(kind: str, stamp: str, meta: Dict, rows: Sequence[Dict],
     return folder
 
 
-def run_quicktest(problem: str = DEFAULT_PROBLEM,
-                  categories: Sequence[str] = QUICK_CATEGORIES,
-                  repeat: int = 1, timeout: int = 0, seed: int = 0,
-                  skip_build: bool = False, dry_run: bool = False) -> Optional[Path]:
-    """快速评测：按文档分类跑 baseline 中的代表算例，返回 ``Test/quicktest_*`` 目录。
-
-    ``repeat``/``timeout`` 为 0 时使用 ``Data/0.Baseline.txt`` 中的值。
-    """
+def _run_grouped(kind: str, group_sizes: Dict[str, Sequence[int]], problem: str,
+                 categories: Sequence[str], repeat: int, timeout: int, seed: int,
+                 skip_build: bool, dry_run: bool) -> Optional[Path]:
+    """Shared flow of the grouped profiles (quicktest / moretest)."""
     problem_dir, cfg, nb = resolve(problem)
     instances = nb.load_baseline(problem_dir)
 
-    unknown = [c for c in categories if c not in QUICK_CATEGORIES]
+    unknown = [c for c in categories if c not in group_sizes]
     if unknown:
-        raise SystemExit(f"未知分类: {', '.join(unknown)}"
-                         f"（可选 {'/'.join(QUICK_CATEGORIES)}）")
+        raise SystemExit(f"未知分类: {', '.join(unknown)}（可选 {'/'.join(group_sizes)}）")
 
     by_name = {i.name: i for i in instances}
     groups = []
     for category in categories:
         names = [i.name for i in instances
-                 if category_of(parse_instance_size(i.name)) == category]
+                 if category_of(parse_instance_size(i.name), group_sizes) == category]
         if not names:
             print(f"[warn] 分类 {category} 在 baseline 中没有算例，跳过")
             continue
@@ -416,17 +417,20 @@ def run_quicktest(problem: str = DEFAULT_PROBLEM,
     if not groups:
         raise SystemExit("没有可测试的算例（检查 --categories 与 Data/0.Baseline.txt）")
 
-    print(f"== 快速评测: {problem_dir.name} (exe={cfg.exe}.exe) ==")
+    title = KIND_TITLE.get(kind, kind)
+    print(f"== {title}: {problem_dir.name} (exe={cfg.exe}.exe) ==")
     plan_sec = 0
+    solves = 0
     for category, names in groups:
         secs = 0
         for name in names:
             inst = by_name[name]
-            secs += (timeout if timeout > 0 else inst.sec_timeout) * \
-                    (repeat if repeat > 0 else inst.repeat)
+            reps = repeat if repeat > 0 else inst.repeat
+            solves += reps
+            secs += (timeout if timeout > 0 else inst.sec_timeout) * reps
         plan_sec += secs
         print(f"  {category:<6} {len(names):>2} 个算例 {secs:>6}s  {', '.join(names)}")
-    print(f"  预计墙钟 {plan_sec} s ({plan_sec / 60.0:.1f} min)")
+    print(f"  共 {solves} 次求解, 总时限 {plan_sec} s ({plan_sec / 60.0:.1f} min)")
 
     if dry_run:
         print("[dry-run] 未执行求解")
@@ -448,11 +452,14 @@ def run_quicktest(problem: str = DEFAULT_PROBLEM,
         rows.extend(rows_from_report(report, category))
     elapsed = time.time() - started
 
+    plan = " / ".join(",".join(str(n) for n in group_sizes[c])
+                      for c in group_sizes if c in categories)
     meta = {
         "问题": problem_dir.name,
         "可执行文件": f"{cfg.exe}.exe",
-        "测试类型": "快速评测（前台运行）",
-        "算例": "baseline 中 n=5..10 / 50,52 / 90,100 的算例",
+        "测试类型": f"{title}（前台运行）",
+        "算例": f"baseline 中 n={plan} 的算例",
+        "总计": f"{solves} 次求解，时限合计 {plan_sec} s（{plan_sec / 60.0:.1f} min）",
         "时限": "各算例 baseline 时限" if timeout <= 0 else f"统一覆盖 {timeout} s",
         "重复次数": str(repeat) if repeat > 0 else "baseline 重复次数",
         "基准种子": str(seed) if seed > 0 else "随机（每个分组独立，已打印）",
@@ -460,7 +467,90 @@ def run_quicktest(problem: str = DEFAULT_PROBLEM,
         "墙钟": f"{elapsed:.1f} s",
         "生成时间": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    return _finish("quicktest", stamp, meta, rows, "category")
+    return _finish(kind, stamp, meta, rows, "category")
+
+
+def run_quicktest(problem: str = DEFAULT_PROBLEM,
+                  categories: Sequence[str] = QUICK_CATEGORIES,
+                  repeat: int = 1, timeout: int = 0, seed: int = 0,
+                  skip_build: bool = False, dry_run: bool = False) -> Optional[Path]:
+    """快速评测（n=5,6,7 / 50 / 100），返回 ``Test/quicktest_*`` 目录。
+
+    ``repeat``/``timeout`` 为 0 时使用 ``Data/0.Baseline.txt`` 中的值。
+    """
+    return _run_grouped("quicktest", QUICK_GROUP_SIZES, problem, categories, repeat, timeout,
+                        seed, skip_build, dry_run)
+
+
+def run_moretest(problem: str = DEFAULT_PROBLEM,
+                 categories: Sequence[str] = MORE_CATEGORIES,
+                 repeat: int = 1, timeout: int = 0, seed: int = 0,
+                 skip_build: bool = False, dry_run: bool = False) -> Optional[Path]:
+    """更多评测（n=5..10 / 50,60,70 / 90,100），返回 ``Test/moretest_*`` 目录。"""
+    return _run_grouped("moretest", MORE_GROUP_SIZES, problem, categories, repeat, timeout,
+                        seed, skip_build, dry_run)
+
+
+def _split_instances(instances: Sequence, parts: int, repeat: int):
+    """LPT bin packing by planned solve time; returns ``(buckets, loads)``."""
+    def cost(inst) -> int:
+        reps = repeat if repeat > 0 else inst.repeat
+        return reps * inst.sec_timeout
+
+    buckets: List[List] = [[] for _ in range(parts)]
+    loads = [0] * parts
+    for inst in sorted(instances, key=lambda i: -cost(i)):
+        target = loads.index(min(loads))
+        buckets[target].append(inst)
+        loads[target] += cost(inst)
+    return buckets, loads
+
+
+def _run_sharded(problem_dir, cfg, nb, buckets: Sequence[Sequence], exe_name: str,
+                 repeat: int, timeout: int, seed: int):
+    """Run every bucket as an independent npbench run on its own exe copy.
+
+    Using ``<exe>_w{k}.exe`` gives every shard its own ``Submission/<exe>_w{k>/run.log``,
+    so the concurrent solver processes never interleave writes to one log file.
+    """
+    workers = len(buckets)
+    source = problem_dir / f"{exe_name}.exe"
+    if not source.is_file():
+        raise SystemExit(f"未找到 {source}, 请先执行 build")
+
+    def run_bucket(k: int):
+        target = problem_dir / f"{exe_name}_w{k}.exe"
+        shutil.copy2(str(source), str(target))
+        # 模板 tester 直接以追加方式写 Submission/<exe>/run.log，不会自建目录。
+        (problem_dir / "Submission" / f"{exe_name}_w{k}").mkdir(parents=True, exist_ok=True)
+        names = [i.name for i in buckets[k]]
+        print(f"[shard w{k}] {len(names)} 个算例 -> {target.name}")
+        return nb.do_run(problem_dir, cfg, ROOT,
+                         exe=f"{exe_name}_w{k}",
+                         repeat=(repeat if repeat > 0 else None),
+                         timeout=(timeout if timeout > 0 else None),
+                         seed=(seed if seed > 0 else None),
+                         pattern=pattern_of(names),
+                         jobs=1, gate=False)
+
+    rows: List[Dict] = []
+    info: List[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(run_bucket, k): k for k in range(workers)}
+        for future in as_completed(futures):
+            k = futures[future]
+            report = future.result()
+            shard_rows = rows_from_report(report, "")
+            rows.extend(shard_rows)
+            feasible = sum(1 for r in shard_rows if num(r.get("found")) is not None)
+            score = sum(num(r.get("score")) or 0.0 for r in shard_rows)
+            info.append(f"w{k}: {len(shard_rows)} 例, 可行 {feasible}, 得分 {score:.2f}")
+    info.sort()
+
+    print("\n== 分片结果 ==")
+    for line in info:
+        print("  " + line)
+    return rows, "; ".join(info)
 
 
 def run_fulltest(problem: str = DEFAULT_PROBLEM, exe: Optional[str] = None,
@@ -471,6 +561,10 @@ def run_fulltest(problem: str = DEFAULT_PROBLEM, exe: Optional[str] = None,
 
     本函数是前台阻塞的；需要后台运行时请按 ``docs/testinfo.md`` 在调用处挂后台。
     ``repeat``/``timeout`` 为 0 时使用 baseline 中的值，``gate=False`` 表示完整扫描。
+
+    ``jobs > 1`` 时按预计耗时把算例分成 ``jobs`` 片，每片用独立的 exe 副本
+    (``<exe>_w0.exe``、``<exe>_w1.exe`` ...)，各写各的 run.log 后再合并；
+    分片时 ``--gate`` 会被自动关闭（等级门限需要全局统计）。
     """
     problem_dir, cfg, nb = resolve(problem)
     instances = nb.load_baseline(problem_dir)
@@ -490,11 +584,25 @@ def run_fulltest(problem: str = DEFAULT_PROBLEM, exe: Optional[str] = None,
         solves += reps
         plan_sec += (timeout if timeout > 0 else inst.sec_timeout) * reps
 
+    workers = max(1, min(jobs, len(selected)))
+    buckets: Optional[List[List]] = None
+    loads: Optional[List[int]] = None
+    if workers > 1:
+        buckets, loads = _split_instances(selected, workers, repeat)
+
     print(f"== 全量评测: {problem_dir.name} (exe={exe_name}.exe) ==")
     print(f"  算例 {len(selected)} 个, 求解 {solves} 次, "
-          f"门限 {'开（未达标提前终止）' if gate else '关（完整扫描）'}"
+          f"门限 {'开（未达标提前终止）' if (gate and workers == 1) else '关（完整扫描）'}"
           + (f", 等级 {list(levels)}" if levels else ""))
-    print(f"  预计墙钟 {plan_sec} s ({plan_sec / 3600.0:.1f} h)")
+    if workers > 1:
+        print("  分片并行: " + ", ".join(
+            f"w{k}({len(buckets[k])} 例/{loads[k]} s)" for k in range(workers)))
+        print(f"  预计墙钟 {plan_sec} s ({plan_sec / 3600.0:.1f} h), "
+              f"{workers} 路并行约 {plan_sec / workers / 3600.0:.1f} h")
+        if gate:
+            print("  [warn] 分片并行时等级门限会失真，已自动关闭 --gate")
+    else:
+        print(f"  预计墙钟 {plan_sec} s ({plan_sec / 3600.0:.1f} h)")
     print("  脚本为前台阻塞运行；后台方式见 docs/testinfo.md（由调用方挂后台）")
 
     if dry_run:
@@ -505,24 +613,34 @@ def run_fulltest(problem: str = DEFAULT_PROBLEM, exe: Optional[str] = None,
 
     stamp = stamp_now()
     started = time.time()
-    report = nb.do_run(problem_dir, cfg, ROOT, exe=exe,
-                       repeat=(repeat if repeat > 0 else None),
-                       timeout=(timeout if timeout > 0 else None),
-                       seed=(seed if seed > 0 else None),
-                       levels=levels, jobs=jobs, gate=gate)
+    if workers > 1:
+        rows, shard_info = _run_sharded(problem_dir, cfg, nb, buckets, exe_name,
+                                        repeat, timeout, seed)
+        gate = False  # 分片后无法做全局等级门限统计
+        aborted = None
+    else:
+        report = nb.do_run(problem_dir, cfg, ROOT, exe=exe,
+                           repeat=(repeat if repeat > 0 else None),
+                           timeout=(timeout if timeout > 0 else None),
+                           seed=(seed if seed > 0 else None),
+                           levels=levels, jobs=1, gate=gate)
+        rows = rows_from_report(report, "")
+        aborted = report.get("summary", {}).get("aborted_at_level")
+        shard_info = "-"
     elapsed = time.time() - started
 
-    rows = rows_from_report(report, "")
-    aborted = report.get("summary", {}).get("aborted_at_level")
     meta = {
         "问题": problem_dir.name,
-        "可执行文件": f"{exe_name}.exe",
+        "可执行文件": f"{exe_name}.exe"
+                      + (f"（副本 {exe_name}_w0..w{workers - 1}）" if workers > 1 else ""),
         "测试类型": "全量评测（前台运行）",
         "算例": f"baseline 全量 {len(selected)} 个"
                 + (f"，等级 {list(levels)}" if levels else ""),
+        "总计": f"{solves} 次求解，时限合计 {plan_sec} s（{plan_sec / 3600.0:.2f} h）",
         "时限": "各算例 baseline 时限" if timeout <= 0 else f"统一覆盖 {timeout} s",
         "重复次数": str(repeat) if repeat > 0 else "baseline 重复次数",
-        "并行进程": str(jobs),
+        "并行": f"{workers} 片（exe 副本，日志隔离）" if workers > 1 else "单进程",
+        "分片": shard_info,
         "基准种子": str(seed) if seed > 0 else "随机（已打印）",
         "门限": "开" if gate else "关（完整扫描）",
         "目标方向": cfg.sense,

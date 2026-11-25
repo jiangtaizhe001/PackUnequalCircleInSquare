@@ -44,19 +44,55 @@
 
 测试时长参照 `0.Baseline.txt`（每个算例用自己的时限，默认重复 1 次）。
 
-| 测试分类 | 具体测试用例 |
-| --- | --- |
-| 小数据 | $5 \le n \le 10$ |
-| 中等数据 | $n = 50, 52$ |
-| 大规模数据 | $n = 90, 100$ |
+| 测试分类 | 具体测试用例 | 算例数（s/i） | 单例时限 | 小计 |
+| --- | --- | --- | --- | --- |
+| 小数据 | $n=5,6,7$ | 6 | 10 s | 60 s |
+| 中等数据 | $n = 50$ | 2 | 200 s | 400 s |
+| 大规模数据 | $n = 100$ | 2 | 300 s | 600 s |
+| **合计** | | **10** | | **1 060 s ≈ 18 min** |
+
+**总时限**：`--repeat 1` 时 **1 060 s（≈ 18 min）**（含编译约 35 s）；`--repeat 5` 时约 **88 min**。
 
 ```powershell
-python tools/run_quicktest.py                            # 三个分类全跑（约 36 min）
+python tools/run_quicktest.py                            # 三个分类全跑（约 18 min）
 python tools/run_quicktest.py --categories small          # 只跑小数据
 python tools/run_quicktest.py --timeout 2                 # 冒烟：统一覆盖 2 s
-python tools/run_quicktest.py --repeat 3 --seed 114514   # 固定种子、重复 3 次
+python tools/run_quicktest.py --repeat 3 --seed 9982   # 固定种子、重复 3 次
 python tools/run_quicktest.py --dry-run                   # 只打印计划
 ```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--categories` | `all` | `all`，或 `small,medium,large` 的逗号组合 |
+| `--repeat` | 1 | 每个算例的重复次数；`0` 表示用 baseline 的值 |
+| `--timeout` | 0 | 统一覆盖时限（秒）；`0` 表示用 baseline 时限 |
+| `--seed` | 0 | 基准种子；`0` 表示随机（会打印） |
+| `--skip-build` / `--dry-run` | 关 | 跳过编译 / 只打印计划 |
+
+### 更多的评测
+
+通过 `tools/run_moretest.py` 执行（前台运行），覆盖比快速评测更宽的一档算例。
+
+测试时长参照 `0.Baseline.txt`（每个算例用自己的时限，默认重复 1 次）。
+
+| 测试分类 | 具体测试用例 | 算例数（s/i） | 单例时限 | 小计 |
+| --- | --- | --- | --- | --- |
+| 小数据 | $5 \le n \le 10$ | 12 | 10 s（n=5..7）/ 20 s（n=8..10） | 180 s |
+| 中等数据 | $n = 50,60,70$ | 6 | 200 s | 1 200 s |
+| 大规模数据 | $n = 90,100$ | 4 | 300 s | 1 200 s |
+| **合计** | | **22** | | **2 580 s ≈ 43 min** |
+
+**总时限**：`--repeat 1` 时 **2 580 s（≈ 43 min）**；`--repeat 5` 时约 **3.6 h**。
+
+```powershell
+python tools/run_moretest.py                             # 三个分类全跑（约 43 min）
+python tools/run_moretest.py --categories medium          # 只跑中等数据
+python tools/run_moretest.py --timeout 2                 # 冒烟：统一覆盖 2 s
+python tools/run_moretest.py --repeat 3 --seed 9982     # 固定种子、重复 3 次
+python tools/run_moretest.py --dry-run                   # 只打印计划
+```
+
+参数与 `run_quicktest.py` 完全一致：
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
@@ -70,6 +106,9 @@ python tools/run_quicktest.py --dry-run                   # 只打印计划
 
 通过 `tools/run_fulltest.py` 执行，按 `0.Baseline.txt` 完整扫描（重复次数与时限都取 baseline，
 默认关闭门限；加 `--gate` 可复现官方「某等级未达标则跳过后续等级」的行为）。
+
+**总时限**：192 个算例 × 5 次 = **960 次求解，167 100 s ≈ 46.4 h**。
+参考：`--repeat 1` ≈ 9.3 h；`--jobs 2`（双分片并行）≈ **23 h**；`--repeat 1 --jobs 2` ≈ 4.6 h。
 
 脚本本身是**前台阻塞**的：后台运行由调用方负责，关闭终端/对话不影响。
 
@@ -94,10 +133,14 @@ Stop-Process -Id <上面的 PID> -Force
 | --- | --- | --- |
 | `--repeat` | 0 | `0` 表示用 baseline 的重复次数 |
 | `--timeout` | 0 | `0` 表示用 baseline 时限 |
-| `--jobs` | 1 | 并行算例进程数（>1 时 Windows 下 `run.log` 可能丢行） |
+| `--jobs` | 1 | 分片并行数（>1 时按预计耗时切分，每片用独立 `<exe>_wK.exe` 副本，各写各的 `run.log`） |
 | `--gate` | 关 | 开启官方门限 |
 | `--levels` | 空 | 只跑指定等级，如 `0,1`（冒烟用） |
 | `--skip-build` / `--dry-run` | 关 | 跳过编译 / 只打印计划 |
+
+> `--jobs K` 采用**分片并行**：按各算例预计耗时（时限 × 次数）做 LPT 均衡切分，为第 k 片生成
+> `<exe>_wK.exe` 副本并写独立的 `Submission/<exe>_wK/run.log`，避免多个进程并发追加同一日志丢行；
+> 分片时 `--gate` 会被自动关闭（等级门限需要全局统计），最终仍只产出一份 `Test/fulltest_*/`。
 
 ### 报告内容
 
@@ -115,6 +158,7 @@ Stop-Process -Id <上面的 PID> -Force
 在 `report.md` 第 5 节给出平均/最差相对差距与总得分的变化，以及逐算例的相对差距差值
 （算例较多时只列改善最多与变差最多的各 15 例，完整数据以 `data.csv` 为准）。
 
-两个入口脚本只做参数解析，编译、运行、日志解析与评分都复用 `tools/npbench.py`；
+三个入口脚本（`run_quicktest.py` / `run_moretest.py` / `run_fulltest.py`）只做参数解析，
+编译、运行、日志解析与评分都复用 `tools/npbench.py`；
 分组、`Test/` 打包、对比与报告渲染集中在 `tools/eval_common.py`（`run_quicktest()` /
 `run_fulltest()`）中。

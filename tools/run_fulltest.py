@@ -3,6 +3,9 @@
 只做参数解析，流程在 ``eval_common.run_fulltest()`` 里：按 Data/0.Baseline.txt 完整扫描，
 结果写入 Test/fulltest_YYMMDDHHMM/{report.md,data.csv}（report 会与上次全量评测对比）。
 
+``--jobs K`` 会按预计耗时把算例切成 K 片，各用独立的 ``<exe>_wK.exe`` 副本与 run.log 并行执行，
+最后合并成同一份报告（分片时 ``--gate`` 自动关闭）。
+
 脚本本身是**前台阻塞**的；需要后台运行时由调用方挂后台，例如（PowerShell）::
 
     # 后台启动，输出重定向到日志，关闭终端/对话不影响
@@ -44,7 +47,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--timeout", type=int, default=0,
                         help="统一覆盖时限（秒）；0（默认）用 baseline 的值")
     parser.add_argument("--jobs", type=int, default=1,
-                        help="并行算例进程数（默认 1；>1 时 Windows 下 run.log 可能丢行）")
+                        help="分片并行数（默认 1；>1 时按预计耗时切分，每片独立 exe 副本与 run.log）")
     parser.add_argument("--seed", type=int, default=0, help="基准种子；0 表示随机（会打印）")
     parser.add_argument("--gate", action="store_true",
                         help="开启官方门限（某等级未达标则跳过后续等级）；默认关闭做完整扫描")
