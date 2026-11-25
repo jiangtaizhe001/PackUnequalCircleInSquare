@@ -279,3 +279,7 @@ Results/
 
 # Run logs and solutions produced by local tests (keep Submission/ReadMe.md)
 */Submission/*/
+
+# Evaluation reports (quicktest_*/fulltest_*) and background run logs
+/Test/
+/logs/

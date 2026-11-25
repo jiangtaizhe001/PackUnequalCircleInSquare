@@ -89,3 +89,38 @@ PROBLEM_REGISTRY = {
 - `obj_col/time_col/viol_cols`：当日志列顺序与模板不同时调整；
 - `flags/std`：为该问题固定的编译选项；
 - 提交源码放在别处时，用 `build --extra-src <目录>` 一并编译（该目录也会加入 `-I`）。
+
+
+## 评测入口脚本
+
+在两个入口脚本之上还有一层流程封装，规范见 `docs/testinfo.md`；流程实现在
+`tools/eval_common.py`（`run_quicktest()` / `run_fulltest()`），入口脚本只做参数解析。
+
+| 脚本 | 用途 | 运行方式 |
+| --- | --- | --- |
+| `run_quicktest.py` | 快速评测：小数据 n=5..10、中等 n=50,52、大规模 n=90,100 | 前台，直接跑完 |
+| `run_fulltest.py` | 全量评测：按 `Data/0.Baseline.txt` 完整扫描 | 前台阻塞，后台由调用方挂 |
+
+```powershell
+python tools/run_quicktest.py                      # 三个分类全跑（约 36 min）
+python tools/run_quicktest.py --categories small    # 只跑小数据
+python tools/run_fulltest.py --levels 0 --repeat 1 --timeout 2   # 冒烟
+
+# 全量评测挂后台（关闭终端/对话不影响）
+New-Item -ItemType Directory -Force logs | Out-Null
+$p = Start-Process -FilePath python -ArgumentList 'tools\run_fulltest.py' `
+     -WorkingDirectory (Get-Location) -WindowStyle Hidden `
+     -RedirectStandardOutput 'logs\fulltest.log' -RedirectStandardError 'logs\fulltest.err' `
+     -PassThru
+$p.Id
+```
+
+产出统一放在 `Test/<kind>_YYMMDDHHMM/`（`kind` 为 `quicktest` 或 `fulltest`）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `report.md` | 测试信息、总体结果、分类/等级汇总、算例明细、与上次同类测试的对比 |
+| `data.csv` | 原始数据：`level, category, instance, runs, feasible_runs, known_best, found, gap, relative_gap, score, avg_ms, errors` |
+
+`npbench.py` 仍然是唯一负责「编译 / 跑单算例 / 解析 run.log / 评分 / 写 `Results/`」的组件，
+`eval_common.py` 只补充分组、`Test/` 打包与对比渲染。
