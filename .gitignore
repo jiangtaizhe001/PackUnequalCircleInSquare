@@ -269,3 +269,13 @@ __pycache__/
 
 # Local Testing results
 Results/
+
+# Build artifacts
+*.exe
+
+# Locally generated test inputs (keep the baseline / instance list)
+/PackUnequalCircleInSquare/Data/*.txt
+!/PackUnequalCircleInSquare/Data/0.Baseline.txt
+
+# Run logs and solutions produced by local tests (keep Submission/ReadMe.md)
+*/Submission/*/

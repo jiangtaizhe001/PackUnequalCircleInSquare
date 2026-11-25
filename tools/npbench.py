@@ -79,15 +79,7 @@ class ProblemConfig:
 # 已知问题的默认约定; 未登记的问题会被自动发现并使用通用默认值。
 PROBLEM_REGISTRY: Dict[str, ProblemConfig] = {
     "MaxNumber": ProblemConfig(exe="mn", sense="max"),
-    "GraphColoring": ProblemConfig(exe="gc", sense="min"),
-    "LatinSquareCompletion": ProblemConfig(exe="lsc", sense="min"),
-    "PCenter": ProblemConfig(exe="pc", sense="min"),
-    "UnicostSetCovering": ProblemConfig(exe="usc", sense="min"),
-    "RoutingAndWavelengthAssignment": ProblemConfig(exe="rwa", sense="min"),
-    "MultiAgentPathFinding2d": ProblemConfig(exe="mapf", sense="min"),
-    "FlexibleJobshopScheduling": ProblemConfig(exe="fjsp", sense="min"),
-    "RectStripPacking": ProblemConfig(exe="rsp", sense="min"),
-    "PackUnequalCircleInSquare": ProblemConfig(exe="pucs", sense="max"),
+    "PackUnequalCircleInSquare": ProblemConfig(exe="pucs", sense="min"),
 }
 
 
