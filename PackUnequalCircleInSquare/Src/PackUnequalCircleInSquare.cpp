@@ -12,6 +12,13 @@
 #include <random>
 #include <vector>
 
+#ifdef SZX_LOCAL_DEBUG // the online judge will not define this macro, so file I/O and SvgDrawer stay local.
+#include "SvgDrawer.h"
+
+#include <fstream>
+#include <iostream>
+#endif // SZX_LOCAL_DEBUG
+
 
 namespace szx {
 
@@ -840,9 +847,41 @@ void solve(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptim
 } // namespace jtz
 
 
+#ifdef SZX_LOCAL_DEBUG
+// write a layout as an HTML/SVG file for local visual inspection.
+void draw(const PackUnequalCircleInSquare& input, const CenterCoords& output, const std::string& filePath = "peccp.visualization.html") {
+	Coord r = 0;
+	goal::SvgDrawer<Coord> sd;
+	for (CircleId c = 0; c < input.circleNum; ++c) {
+		const Len d = (std::max)(std::abs(output[c][0]), std::abs(output[c][1])) + input.radii[c];
+		if (d > r) { r = d; }
+		sd.circle(output[c][0], output[c][1], input.radii[c], std::to_string(c));
+	}
+	sd.rect(-r, -r, 2 * r, 2 * r);
+	std::ofstream ofs(filePath);
+	ofs << sd.toStr(-r - 1, -r - 1, 2 * r + 2, 2 * r + 2, "1080px", "1080px",
+		"<style>circle, rect { stroke:black; stroke-width: 1px; fill:transparent; vector-effect: non-scaling-stroke; } text { vector-effect: non-scaling-stroke; }</style>") << std::endl;
+}
+#endif // SZX_LOCAL_DEBUG
+
+
 // solver entrance.
 void solvePackUnequalCircleInSquare(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptima, TimeLeft restMilliSec, int seed) {
+#ifdef SZX_LOCAL_DEBUG
+	// remember the best layout so that the visualization is written once when the search ends.
+	CenterCoords bestOutput;
+	Len bestSquareLen = 0.0;
+	bool hasOutput = false;
+	jtz::solve(pucs, [&](const CenterCoords& output, Len objVal) {
+		bestOutput = output;
+		bestSquareLen = objVal;
+		hasOutput = true;
+		return reportNewOptima(output, objVal);
+	}, restMilliSec, seed);
+	if (hasOutput) { draw(pucs, bestOutput); }
+#else
 	jtz::solve(pucs, reportNewOptima, restMilliSec, seed);
+#endif // SZX_LOCAL_DEBUG
 }
 
 }
