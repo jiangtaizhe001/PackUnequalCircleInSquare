@@ -6,21 +6,18 @@
 
 #include "PackUnequalCircleInSquare.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <random>
 #include <vector>
 
 
-using namespace std;
-
-
 namespace szx {
 
 
 // =============================================================================================
-// Randomized perturbation + event driven billiard compaction inside a monotonic basin hopping
-// framework (see `docs/alg1.md`).
+// Adaptive perturbations and event-driven billiard compaction (see `docs/alg1-opt.md`).
 //
 // The unit square model of the document is used: `a[i] = radii[i] / max(radii)` is the normalized
 // radius, `s` is the common scale (the simulated radius of circle `i` is `a[i] * s`), and
@@ -71,7 +68,13 @@ struct Rng {
 // tunable parameters (the starting values come from the table of docs/alg1.md).
 struct Params {
 	Coord eta;                 // relative safety margin of a feasible snapshot.
-	Coord geomTol;             // tolerance of the full geometry check.
+	bool useSweptBoxes = true;
+	bool allowWorsening = true;
+	Coord thetaInitial = 0.001;
+	Coord thetaMin = 1e-5;
+	Coord thetaMax = 0.005;
+	Coord thetaFactor = 0.75;
+	Coord acceptRejectRatio = 0.5;
 	Coord shrinkBase;          // base shrink ratio before a perturbation.
 	Coord shrinkMax;
 	Coord shrinkStep;          // shrink ratio increment per continuous failure.
@@ -89,17 +92,16 @@ struct Params {
 	int stallLimit;            // stalled segments that terminate one compaction.
 	int restartLimit;          // continuous failures that trigger a restart.
 	int zeroEventLimit;        // consecutive zero time events that terminate a segment.
-	long long compactBudgetMs; // hard cap of the wall clock budget of one compaction.
 	long long timeMarginMs;    // reserved part of the global time limit.
-	Coord acceptTol;           // relative scale improvement needed to accept a candidate.
+	Coord acceptTol;           // relative side-length tolerance for acceptance.
 	Coord boundTol;            // relative gap to the scale upper bound that stops the search.
 
 	Params()
-		: eta(1e-9), geomTol(1e-12), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
+		: eta(1e-9), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
 		alphaBase(0.2), alphaMax(0.6), alphaFailStep(0.02), globalAlphaScale(0.6),
 		globalPerturbProb(0.5), perturbAttempts(8), kappa(0.05), mixDuration(2.0), segDuration(8.0),
 		eventPerCircle(40), maxGrowthSegments(24), stallLimit(3), restartLimit(30),
-		zeroEventLimit(64), compactBudgetMs(20000), timeMarginMs(30), acceptTol(1e-6), boundTol(1e-9) {}
+		zeroEventLimit(64), timeMarginMs(30), acceptTol(1e-6), boundTol(1e-9) {}
 };
 
 } // namespace common
@@ -124,27 +126,85 @@ Coord capScale(const common::Positions& p, const std::vector<Coord>& a) {
 	return cap;
 }
 
-// minimum gap over all circle-circle and circle-wall constraints.
-Coord minGap(const common::Positions& p, const std::vector<Coord>& a, Coord s) {
-	const int n = static_cast<int>(a.size());
-	Coord gap = common::Inf;
-	for (int i = 0; i < n; ++i) {
-		const Coord r = a[i] * s;
-		gap = common::min2(gap, p[i][0] - r);
-		gap = common::min2(gap, 1.0 - p[i][0] - r);
-		gap = common::min2(gap, p[i][1] - r);
-		gap = common::min2(gap, 1.0 - p[i][1] - r);
-		for (int j = 0; j < i; ++j) {
-			const Coord dx = p[i][0] - p[j][0];
-			const Coord dy = p[i][1] - p[j][1];
-			gap = common::min2(gap, std::sqrt(dx * dx + dy * dy) - (a[i] + a[j]) * s);
-		}
+// Distance from a point to the closest wall.
+Coord wallClearance(const Coord2d& p) {
+	return common::min2(common::min2(p[0], 1.0 - p[0]), common::min2(p[1], 1.0 - p[1]));
+}
+
+// Clearance of a destination, optionally ignoring the circle being moved.
+Coord clearance(const Coord2d& q, const common::Layout& layout,
+	const std::vector<Coord>& a, int ignored, const std::vector<int>& placed)
+{
+	Coord gap = wallClearance(q);
+	for (int j : placed) {
+		if (j == ignored) { continue; }
+		gap = common::min2(gap, std::hypot(q[0] - layout.p[j][0], q[1] - layout.p[j][1]) - a[j] * layout.s);
 	}
 	return gap;
 }
 
-bool isFeasible(const common::Positions& p, const std::vector<Coord>& a, Coord s, Coord tol) {
-	return (minGap(p, a, s) >= -tol);
+bool jumpToGap(common::Layout& shrunk, const common::Layout& current, const std::vector<Coord>& a,
+	common::Rng& rng, const TimeLeft& restMilliSec)
+{
+	const int n = static_cast<int>(a.size());
+	std::vector<int> indices(n), contacts(n, 0);
+	for (int i = 0; i < n; ++i) {
+		if (restMilliSec() <= 0) { return false; }
+		indices[i] = i;
+		const Coord radius = a[i] * current.s;
+		const Coord nearWall = 1.05 * radius;
+		for (Coord x : current.p[i]) {
+			contacts[i] += (x <= nearWall) + (1.0 - x <= nearWall);
+		}
+		for (int j = 0; j < i; ++j) {
+			const Coord nearPair = 1.05 * (a[i] + a[j]) * current.s;
+			const Coord dx = current.p[i][0] - current.p[j][0];
+			const Coord dy = current.p[i][1] - current.p[j][1];
+			if (dx * dx + dy * dy <= nearPair * nearPair) {
+				++contacts[i];
+				++contacts[j];
+			}
+		}
+	}
+	std::vector<int> ranked = indices;
+	std::stable_sort(ranked.begin(), ranked.end(), [&](int i, int j) {
+		if (contacts[i] != contacts[j]) { return contacts[i] > contacts[j]; }
+		return a[i] < a[j];
+	});
+	const int randomCircle = rng.randomInt(n);
+	if (n > 5) { ranked.resize(5); }
+	if (std::find(ranked.begin(), ranked.end(), randomCircle) == ranked.end()) {
+		ranked.push_back(randomCircle);
+	}
+
+	const int grid = 8 + static_cast<int>(common::min2(16.0, std::sqrt(static_cast<Coord>(n))));
+	for (int i : ranked) {
+		const Coord radius = a[i] * shrunk.s;
+		const Coord inset = radius + 2e-10;
+		Coord bestGap = radius + 1e-10;
+		Coord2d destination = shrunk.p[i];
+		for (int y = 0; y <= grid; ++y) {
+			if (restMilliSec() <= 0) { return false; }
+			for (int x = 0; x <= grid; ++x) {
+				const Coord2d q = {{inset + (1.0 - 2.0 * inset) * x / grid,
+					inset + (1.0 - 2.0 * inset) * y / grid}};
+				const Coord dx = q[0] - shrunk.p[i][0];
+				const Coord dy = q[1] - shrunk.p[i][1];
+				if (dx * dx + dy * dy <= radius * radius) { continue; }
+				const Coord gap = clearance(q, shrunk, a, i, indices);
+				if (gap >= bestGap) {
+					bestGap = gap;
+					destination = q;
+				}
+			}
+		}
+		if (destination == shrunk.p[i]) { continue; }
+		const Coord2d original = shrunk.p[i];
+		shrunk.p[i] = destination;
+		if (capScale(shrunk.p, a) >= shrunk.s) { return true; }
+		shrunk.p[i] = original;
+	}
+	return false;
 }
 
 // upper bound of the common scale given by the container area and by the largest circle.
@@ -186,6 +246,37 @@ common::Layout rowLayout(const std::vector<Coord>& a, common::Rng& rng, bool shu
 		x += 2.0 * a[c] * s + gap;
 	}
 	return common::Layout(p, s);
+}
+
+// Place larger circles first and reduce the scale when sampled positions run out.
+common::Layout restartLayout(const std::vector<Coord>& a, common::Rng& rng,
+	Coord scale, const TimeLeft& restMilliSec)
+{
+	const int n = static_cast<int>(a.size());
+	std::vector<int> order(n);
+	for (int i = 0; i < n; ++i) { order[i] = i; }
+	std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return a[i] > a[j]; });
+	common::Layout layout(common::Positions(n), scale);
+	std::vector<int> placed;
+	for (int trial = 0; trial < 6 && restMilliSec() > 0; ++trial) {
+		placed.clear();
+		for (int i : order) {
+			if (restMilliSec() <= 0) { return rowLayout(a, rng, true); }
+			const Coord inset = a[i] * layout.s + 1e-10;
+			for (int sample = 0; sample < 64; ++sample) {
+				const Coord2d q = {{rng.randomIn(inset, 1.0 - inset), rng.randomIn(inset, 1.0 - inset)}};
+				if (clearance(q, layout, a, i, placed) >= a[i] * layout.s + 1e-12) {
+					layout.p[i] = q;
+					placed.push_back(i);
+					break;
+				}
+			}
+			if (placed.empty() || placed.back() != i) { break; }
+		}
+		if (placed.size() == a.size() && capScale(layout.p, a) >= layout.s) { return layout; }
+		layout.s *= 0.85;
+	}
+	return rowLayout(a, rng, true);
 }
 
 // tightest feasible scale of a given center layout (used to keep the best feasible snapshot).
@@ -231,7 +322,7 @@ enum SegmentStatus { SegmentFinished = 0, SegmentBlocked = 1, SegmentFailed = 2 
 
 struct SegmentResult {
 	common::Layout safe; // last verified feasible snapshot.
-	int status;
+	SegmentStatus status;
 	int events;
 
 	SegmentResult() : status(SegmentFinished), events(0) {}
@@ -315,47 +406,81 @@ Coord wallContactTime(const Sim& sim, const std::vector<Coord>& a, Coord g, int 
 	return common::max2(t, 0.0);
 }
 
-// earliest event of the current instant, together with the minimum gap of all constraints.
-bool scanEvent(const Sim& sim, const std::vector<Coord>& a, Coord g, Event& ev, Coord& minGap) {
+struct SweptBox {
+	Coord minX, maxX, minY, maxY;
+	int circle;
+};
+
+using CirclePairs = std::vector<std::vector<int>>;
+
+void buildPairs(const Sim& sim, const std::vector<Coord>& a, Coord g, Coord horizon,
+	bool useSweptBoxes, std::vector<SweptBox>& boxes, CirclePairs& pairs)
+{
 	const int n = static_cast<int>(a.size());
-	ev.type = NoEvent;
-	ev.t = common::Inf;
-	minGap = common::Inf;
-	for (int i = 0; i < n; ++i) {
-		for (int w = 0; w < 4; ++w) {
-			const Coord h = wallDistance(sim.p, i, w) - a[i] * sim.s;
-			if (h < minGap) { minGap = h; }
-			const Coord t = wallContactTime(sim, a, g, i, w);
-			if (t < ev.t) { ev.t = t; ev.type = CircleWall; ev.i = i; ev.j = w; }
+	for (auto& neighbors : pairs) { neighbors.clear(); }
+	if (!useSweptBoxes) {
+		for (int i = 0; i < n; ++i) {
+			for (int j = 0; j < i; ++j) { pairs[i].push_back(j); }
 		}
-		for (int j = 0; j < i; ++j) {
-			const Coord dx = sim.p[i][0] - sim.p[j][0];
-			const Coord dy = sim.p[i][1] - sim.p[j][1];
-			const Coord gap = std::sqrt(dx * dx + dy * dy) - (a[i] + a[j]) * sim.s;
-			if (gap < minGap) { minGap = gap; }
-			const Coord t = pairContactTime(sim, a, g, i, j);
-			if (t < ev.t) { ev.t = t; ev.type = CirclePair; ev.i = i; ev.j = j; }
+		return;
+	}
+	const Coord endScale = sim.s + horizon * g;
+	for (int i = 0; i < n; ++i) {
+		const Coord x = sim.p[i][0], y = sim.p[i][1];
+		const Coord endX = x + horizon * sim.v[i][0];
+		const Coord endY = y + horizon * sim.v[i][1];
+		const Coord radius = a[i] * endScale + TouchEps;
+		boxes[i] = {common::min2(x, endX) - radius, common::max2(x, endX) + radius,
+			common::min2(y, endY) - radius, common::max2(y, endY) + radius, i};
+	}
+	std::sort(boxes.begin(), boxes.end(), [](const SweptBox& a, const SweptBox& b) {
+		return a.minX < b.minX;
+	});
+	for (int k = 0; k < n; ++k) {
+		const SweptBox& aBox = boxes[k];
+		for (int l = k + 1; l < n && boxes[l].minX <= aBox.maxX; ++l) {
+			const SweptBox& bBox = boxes[l];
+			if (bBox.minY > aBox.maxY || aBox.minY > bBox.maxY) { continue; }
+			const int i = (std::max)(aBox.circle, bBox.circle);
+			const int j = (std::min)(aBox.circle, bBox.circle);
+			pairs[i].push_back(j);
 		}
 	}
-	return (ev.type != NoEvent);
+	for (auto& neighbors : pairs) { std::sort(neighbors.begin(), neighbors.end()); }
+}
+
+Event scanEvent(const Sim& sim, const std::vector<Coord>& a, Coord g,
+	Coord horizon, const CirclePairs& pairs)
+{
+	Event ev;
+	for (int i = 0; i < static_cast<int>(a.size()); ++i) {
+		for (int w = 0; w < 4; ++w) {
+			const Coord t = wallContactTime(sim, a, g, i, w);
+			if (t <= horizon && t < ev.t) { ev.t = t; ev.type = CircleWall; ev.i = i; ev.j = w; }
+		}
+		for (int j : pairs[i]) {
+			const Coord t = pairContactTime(sim, a, g, i, j);
+			if (t <= horizon && t < ev.t) { ev.t = t; ev.type = CirclePair; ev.i = i; ev.j = j; }
+		}
+	}
+	return ev;
 }
 
 // resolve all still closing contacts of the current instant (Gauss-Seidel sweeps);
-// returns 0 when the batch is settled and 1 when the iteration limit is exceeded.
-int resolveBatch(Sim& sim, const std::vector<Coord>& a, Coord g, Coord& minGap, int maxIter) {
+// Also checks the predicted pairs and all walls for penetration after each advance.
+SegmentStatus resolveBatch(Sim& sim, const std::vector<Coord>& a, Coord g, const CirclePairs& pairs, bool atEvent, int maxIter) {
 	const int n = static_cast<int>(a.size());
-	minGap = common::Inf;
 	for (int iter = 0; iter < maxIter; ++iter) {
 		bool changed = false;
 		for (int i = 0; i < n; ++i) {
-			for (int j = 0; j < i; ++j) {
+			for (int j : pairs[i]) {
 				Coord dx = sim.p[i][0] - sim.p[j][0];
 				Coord dy = sim.p[i][1] - sim.p[j][1];
 				const Coord dist = std::sqrt(dx * dx + dy * dy);
 				const Coord ab = a[i] + a[j];
 				const Coord gap = dist - ab * sim.s;
-				if ((iter == 0) && (gap < minGap)) { minGap = gap; }
-				if (gap > TouchEps) { continue; }
+				if (!(gap >= -PenetrationTol)) { return SegmentFailed; }
+				if (!atEvent || gap > TouchEps) { continue; }
 				Coord nx, ny;
 				if (dist <= CoincidentDist) { // separate coincident centers along a fixed direction.
 					const Coord ang = common::TwoPi * (0.7548776662 * i + 0.5698402910 * j);
@@ -375,8 +500,8 @@ int resolveBatch(Sim& sim, const std::vector<Coord>& a, Coord g, Coord& minGap, 
 				Coord nx, ny;
 				wallNormal(w, nx, ny);
 				const Coord h = wallDistance(sim.p, i, w) - a[i] * sim.s;
-				if ((iter == 0) && (h < minGap)) { minGap = h; }
-				if (h > TouchEps) { continue; }
+				if (!(h >= -PenetrationTol)) { return SegmentFailed; }
+				if (!atEvent || h > TouchEps) { continue; }
 				const Coord u = nx * sim.v[i][0] + ny * sim.v[i][1] - a[i] * g;
 				if (u >= -RateEps) { continue; }
 				sim.v[i][0] -= 2.0 * u * nx;
@@ -384,15 +509,28 @@ int resolveBatch(Sim& sim, const std::vector<Coord>& a, Coord g, Coord& minGap, 
 				changed = true;
 			}
 		}
-		if (!changed) { return 0; }
+		if (!changed) { return SegmentFinished; }
 	}
-	return 1;
+	return SegmentBlocked;
+}
+
+// Tighten the last state that passed the local checks into a feasible snapshot.
+void finishSegment(SegmentResult& res, const common::Layout& start, const std::vector<Coord>& a,
+	const common::Params& pr)
+{
+	const Coord cap = geom::capScale(res.safe.p, a);
+	if (cap > 0.0) {
+		res.safe.s = common::min2(res.safe.s, (1.0 - pr.eta) * cap);
+	} else {
+		res.safe = start;
+	}
 }
 
 // one simulated segment: free flight with scale growth `g` interrupted by elastic contacts.
+// `fullScan` disables the swept-box filter and is used to redo a failed segment.
 SegmentResult billiards(const common::Layout& start, const std::vector<Coord>& a, Coord g,
 	Coord duration, int maxEvents, common::Rng& rng, const common::Params& pr, Coord sMax,
-	const TimeLeft& restMilliSec)
+	const TimeLeft& restMilliSec, bool fullScan = false)
 {
 	const int n = static_cast<int>(a.size());
 	SegmentResult res;
@@ -409,33 +547,32 @@ SegmentResult billiards(const common::Layout& start, const std::vector<Coord>& a
 		sim.v[i][1] = std::sin(ang);
 	}
 
-	res.safe.s = common::min2(sim.s, (1.0 - pr.eta) * geom::capScale(sim.p, a));
-
-	Event ev;
-	Coord minGap = common::Inf;
-	scanEvent(sim, a, g, ev, minGap);
-
+	std::vector<SweptBox> boxes(n);
+	CirclePairs pairs(n);
+	const bool useBoxes = pr.useSweptBoxes && !fullScan;
+	if (!useBoxes) { buildPairs(sim, a, g, 0.0, false, boxes, pairs); }
 	const int maxBatchIter = (4 * n > 64) ? (4 * n) : 64;
 	Coord t = 0.0;
 	int zeroRun = 0;
 
-	while (t < duration) {
-		if (!(restMilliSec() > 0)) { break; } // the required time out check.
-		if ((g > 0.0) && (sim.s >= sMax)) { break; }
-
-		Coord dt = duration - t;
-		if (g > 0.0) {
-			const Coord growTime = (sMax - sim.s) / g;
-			if (growTime < dt) { dt = growTime; }
+	while (t < duration && res.events < maxEvents && restMilliSec() > 0) {
+		Coord horizon = duration - t;
+		if (g > 0.0) { horizon = common::min2(horizon, (sMax - sim.s) / g); }
+		if (useBoxes) {
+			// Keep the fastest swept disk from crossing a large part of the box.
+			Coord maxSpeed = 0.0;
+			for (const Coord2d& v : sim.v) {
+				maxSpeed = common::max2(maxSpeed, common::max2(std::fabs(v[0]), std::fabs(v[1])));
+			}
+			if (maxSpeed + g > 0.0) { horizon = common::min2(horizon, 0.05 / (maxSpeed + g)); }
 		}
-		bool atEvent = false;
-		if ((ev.type != NoEvent) && (ev.t <= dt)) {
-			dt = common::max2(ev.t, 0.0);
-			atEvent = true;
-		}
-		if (dt < 0.0) { dt = 0.0; }
+		if (!(horizon > 0.0)) { break; }
 
-		if (dt > 0.0) {
+		if (useBoxes) { buildPairs(sim, a, g, horizon, true, boxes, pairs); }
+		const Event ev = scanEvent(sim, a, g, horizon, pairs);
+		const bool atEvent = ev.type != NoEvent;
+		const Coord dt = atEvent ? ev.t : horizon;
+		if (t + dt > t) {
 			for (int i = 0; i < n; ++i) {
 				sim.p[i][0] += sim.v[i][0] * dt;
 				sim.p[i][1] += sim.v[i][1] * dt;
@@ -444,29 +581,26 @@ SegmentResult billiards(const common::Layout& start, const std::vector<Coord>& a
 			t += dt;
 			zeroRun = 0;
 		} else if (++zeroRun > pr.zeroEventLimit) {
-			break; // give up on a stuck sequence of zero time events.
+			res.status = SegmentBlocked;
+			finishSegment(res, start, a, pr);
+			return res;
 		}
 
-		scanEvent(sim, a, g, ev, minGap);
-		if (minGap < -PenetrationTol) { res.status = SegmentFailed; return res; }
+		res.status = resolveBatch(sim, a, g, pairs, atEvent, maxBatchIter);
+		if (res.status != SegmentFinished) { finishSegment(res, start, a, pr); return res; }
+		if (atEvent) { ++res.events; }
+		// Remember the latest state that passed the local checks; it is tightened on return.
+		res.safe.p = sim.p;
+		res.safe.s = sim.s;
+	}
 
-		if (atEvent) {
-			if (resolveBatch(sim, a, g, minGap, maxBatchIter) != 0) {
-				res.status = SegmentBlocked;
-				return res;
-			}
-			++res.events;
-			scanEvent(sim, a, g, ev, minGap);
-			if (minGap < -PenetrationTol) { res.status = SegmentFailed; return res; }
-			if (res.events >= maxEvents) { break; }
-		}
-
-		const Coord cap = geom::capScale(sim.p, a);
-		if (!(cap > 0.0)) { res.status = SegmentFailed; return res; }
+	const Coord cap = geom::capScale(sim.p, a);
+	if (cap > 0.0 && cap >= sim.s - PenetrationTol) {
 		res.safe.p = sim.p;
 		res.safe.s = common::min2(sim.s, (1.0 - pr.eta) * cap);
-
-		if ((g > 0.0) && (sim.s >= sMax)) { break; }
+	} else {
+		finishSegment(res, start, a, pr);
+		res.status = SegmentFailed;
 	}
 	return res;
 }
@@ -493,14 +627,16 @@ common::Layout perturbLayout(const common::Layout& l, const std::vector<Coord>& 
 	return common::Layout(q, l.s);
 }
 
-// shrink the common scale and perturb the centers, keeping the result feasible.
-common::Layout shrinkAndPerturb(const common::Layout& cur, const std::vector<Coord>& a,
-	common::Rng& rng, int failures, const common::Params& pr)
+common::Layout shrinkLayout(const common::Layout& cur, int failures, const common::Params& pr) {
+	const Coord shrink = common::min2(pr.shrinkMax, pr.shrinkBase + pr.shrinkStep * failures);
+	return common::Layout(cur.p, (1.0 - shrink) * cur.s);
+}
+
+// Try random displacements at the reduced scale with amplitude backoff.
+common::Layout randomPerturb(const common::Layout& cur, const common::Layout& shrunk, const std::vector<Coord>& a,
+	common::Rng& rng, int failures, const common::Params& pr, const TimeLeft& restMilliSec)
 {
 	const int n = static_cast<int>(a.size());
-	Coord shrink = pr.shrinkBase + pr.shrinkStep * failures;
-	if (shrink > pr.shrinkMax) { shrink = pr.shrinkMax; }
-	const Coord s0 = (1.0 - shrink) * cur.s;
 
 	Coord alpha = pr.alphaBase + pr.alphaFailStep * failures;
 	if (alpha > pr.alphaMax) { alpha = pr.alphaMax; }
@@ -516,97 +652,136 @@ common::Layout shrinkAndPerturb(const common::Layout& cur, const std::vector<Coo
 	}
 	Coord amp = global ? (alpha * pr.globalAlphaScale) : alpha;
 
-	for (int attempt = 0; attempt < pr.perturbAttempts; ++attempt) {
+	for (int attempt = 0; attempt < pr.perturbAttempts && restMilliSec() > 0; ++attempt) {
 		common::Layout cand = perturbLayout(cur, a, rng, amp, sel);
-		if (s0 <= (1.0 - pr.eta) * geom::capScale(cand.p, a)) {
-			cand.s = s0;
+		if (shrunk.s <= (1.0 - pr.eta) * geom::capScale(cand.p, a)) {
+			cand.s = shrunk.s;
 			return cand;
 		}
 		amp *= 0.5;
 	}
-	return common::Layout(cur.p, s0); // fallback: shrink only.
+	return shrunk;
 }
 
-// mixing segment plus a few growth segments; returns the best feasible layout it has visited.
+// Keep the best verified snapshot across mixing and growth segments.
 common::Layout compact(const common::Layout& start, const std::vector<Coord>& a,
-	common::Rng& rng, const common::Params& pr, Coord sMax, const TimeLeft& restMilliSec, long long budgetMs)
+	common::Rng& rng, const common::Params& pr, Coord sMax, const TimeLeft& restMilliSec, bool mix)
 {
 	const int eventBudget = pr.eventPerCircle * static_cast<int>(a.size());
-	common::Layout state = geom::tighten(start, a, pr.eta);
-	common::Layout localBest = state;
+	const TimeLeft compactionTimeLeft = [&]() { return restMilliSec() - pr.timeMarginMs; };
+	common::Layout state = start;
+	common::Layout localBest = start;
+	if (mix && compactionTimeLeft() > 0) {
+		state = collision::billiards(state, a, 0.0, pr.mixDuration, eventBudget,
+			rng, pr, sMax, compactionTimeLeft).safe;
+		if (state.s > localBest.s) { localBest = state; }
+	}
 
-	collision::SegmentResult seg = collision::billiards(state, a, 0.0, pr.mixDuration, eventBudget, rng, pr, sMax, restMilliSec);
-	state = geom::tighten(seg.safe, a, pr.eta);
-	if (state.s > localBest.s) { localBest = state; }
-
-	const long long beginMs = restMilliSec(); // the given remaining time callback is the only clock used.
-	Coord g = pr.kappa * state.s;
+	Coord g = pr.kappa * start.s;
 	int stalls = 0;
-	for (int k = 0; k < pr.maxGrowthSegments; ++k) {
-		if (!(restMilliSec() > 0)) { break; }
-		if ((beginMs - restMilliSec()) >= budgetMs) { break; }
-		seg = collision::billiards(state, a, g, pr.segDuration, eventBudget, rng, pr, sMax, restMilliSec);
-		state = geom::tighten(seg.safe, a, pr.eta);
-		if (state.s > localBest.s * (1.0 + 1e-12)) {
+	for (int k = 0; k < pr.maxGrowthSegments && compactionTimeLeft() > 0; ++k) {
+		if (localBest.s >= sMax * (1.0 - pr.boundTol)) { break; }
+		collision::SegmentResult seg = collision::billiards(state, a, g, pr.segDuration,
+			eventBudget, rng, pr, sMax, compactionTimeLeft);
+		if (seg.status != collision::SegmentFinished && compactionTimeLeft() > 0) {
+			// Redo the failed segment once from its last verified snapshot with the full
+			// circle-pair scan (docs/alg1-opt.md, section 3).
+			const collision::SegmentResult retry = collision::billiards(seg.safe, a, g, pr.segDuration,
+				eventBudget, rng, pr, sMax, compactionTimeLeft, true);
+			if (retry.safe.s > seg.safe.s) { seg.safe = retry.safe; }
+			seg.status = retry.status;
+		}
+		const bool improved = (seg.safe.s > state.s);
+		if (improved) { state = seg.safe; }
+		if (state.s > localBest.s) {
 			localBest = state;
 			stalls = 0;
-		} else {
-			++stalls;
+		} else if (++stalls >= pr.stallLimit) {
+			break;
 		}
-		if ((seg.status == collision::SegmentFinished) && (state.s < sMax * (1.0 - 1e-12))) {
-			g = pr.kappa * state.s; // the segment was cut by its own budget, keep the same relative rate.
-		} else {
-			g *= 0.5; // blocked or saturated: continue from the safe snapshot with a slower compaction.
-		}
-		if (stalls >= pr.stallLimit) { break; }
+		// Grow fast while segments make progress; slow down on stalls or blockage so that the
+		// remaining segments refine the layout instead of growing it.
+		if (seg.status != collision::SegmentFinished || !improved) { g *= 0.5; }
 	}
 	return localBest;
 }
 
-// monotonic basin hopping over the compacted layouts.
-common::Layout hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr,
-	const TimeLeft& restMilliSec, const std::function<void(const common::Layout&)>& onImprove)
+void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr, Coord rMax,
+	const TimeLeft& restMilliSec, const std::function<bool(const common::Layout&, CenterCoords&)>& verify,
+	const ReportNewOptima& report)
 {
 	const Coord sMax = geom::scaleUpperBound(a);
-
-	long long budgetMs = restMilliSec() / 8;
-	if (budgetMs < 500) { budgetMs = 500; }
-	if (budgetMs > pr.compactBudgetMs) { budgetMs = pr.compactBudgetMs; }
-
 	const common::Layout base = geom::tighten(geom::rowLayout(a, rng, false), a, pr.eta);
-	common::Layout current = compact(base, a, rng, pr, sMax, restMilliSec, budgetMs);
-	common::Layout best = (current.s > base.s) ? current : base;
-	onImprove(best);
+	CenterCoords output;
+	if (!verify(base, output)) { return; }
+
+	common::Layout current = base;
+	common::Layout best = base;
+	auto updateBest = [&](const common::Layout& candidate) {
+		const Coord side = rMax / candidate.s;
+		if (!(side < rMax / best.s)) { return false; }
+		best = candidate;
+		report(output, side);
+		return true;
+	};
+	report(output, rMax / base.s);
+	if (restMilliSec() > pr.timeMarginMs && best.s < sMax * (1.0 - pr.boundTol)) {
+		const common::Layout initial = compact(base, a, rng, pr, sMax, restMilliSec, true);
+		if (verify(initial, output)) {
+			current = initial;
+			updateBest(initial);
+		}
+	}
 
 	int failures = 0;
-	while (restMilliSec() > pr.timeMarginMs) {
-		if (best.s >= sMax * (1.0 - pr.boundTol)) { break; } // the provable upper bound is reached.
-
-		budgetMs = restMilliSec() / 8;
-		if (budgetMs < 500) { budgetMs = 500; }
-		if (budgetMs > pr.compactBudgetMs) { budgetMs = pr.compactBudgetMs; }
-
-		if (failures >= pr.restartLimit) { // long stagnation: restart from a new row layout.
-			const common::Layout start = shrinkAndPerturb(geom::rowLayout(a, rng, true), a, rng, 0, pr);
-			current = compact(start, a, rng, pr, sMax, restMilliSec, budgetMs);
-			if (current.s > best.s) { best = current; onImprove(best); }
-			failures = 0;
+	int accepted = 0;
+	int rejected = 0;
+	bool useGap = false;
+	Coord theta = pr.thetaInitial;
+	while (restMilliSec() > pr.timeMarginMs && best.s < sMax * (1.0 - pr.boundTol)) {
+		if (failures >= pr.restartLimit) {
+			const common::Layout start = geom::restartLayout(a, rng, 0.9 * best.s, restMilliSec);
+			const common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, true);
+			if (verify(candidate, output)) {
+				current = candidate;
+				updateBest(candidate);
+			} else if (verify(start, output)) {
+				current = start;
+				updateBest(start);
+			} else {
+				current = best;
+			}
+			failures = accepted = rejected = 0;
+			useGap = false;
+			theta = pr.thetaInitial;
 			continue;
 		}
 
-		const common::Layout start = shrinkAndPerturb(current, a, rng, failures, pr);
-		const common::Layout cand = compact(start, a, rng, pr, sMax, restMilliSec, budgetMs);
-		if (geom::isFeasible(cand.p, a, cand.s, pr.geomTol)) {
-			if (cand.s > best.s) { best = cand; onImprove(best); }
-			if (cand.s > current.s * (1.0 + pr.acceptTol)) {
-				current = cand;
+		common::Layout start = shrinkLayout(current, failures, pr);
+		const bool jumped = useGap && geom::jumpToGap(start, current, a, rng, restMilliSec);
+		if (!jumped) { start = randomPerturb(current, start, a, rng, failures, pr, restMilliSec); }
+		const common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, !jumped);
+		if (verify(candidate, output)) {
+			const Coord delta = current.s / candidate.s - 1.0;
+			const bool boundedWorsening = pr.allowWorsening && delta > pr.acceptTol && delta <= theta
+				&& best.s / candidate.s <= 1.0 + pr.thetaMax;
+			if (delta < -pr.acceptTol || boundedWorsening) {
+				current = candidate;
+				++accepted;
+			} else {
+				++rejected;
+			}
+			theta = accepted > pr.acceptRejectRatio * rejected ? theta * pr.thetaFactor : theta / pr.thetaFactor;
+			theta = common::max2(pr.thetaMin, common::min2(theta, pr.thetaMax));
+			if (updateBest(candidate)) {
 				failures = 0;
+				useGap = jumped;
 				continue;
 			}
 		}
 		++failures;
+		useGap = !useGap;
 	}
-	return best;
 }
 
 } // namespace basin
@@ -615,10 +790,11 @@ common::Layout hop(const std::vector<Coord>& a, common::Rng& rng, const common::
 // ------------------------------ entrance of the unit square model -----------------------------
 void solve(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptima, TimeLeft restMilliSec, int seed) {
 	const int n = pucs.circleNum;
-	if (n <= 0) { return; }
+	if (n <= 0 || pucs.radii.size() < static_cast<size_t>(n)) { return; }
 
 	Coord rMax = 0.0;
 	for (int i = 0; i < n; ++i) {
+		if (!(pucs.radii[i] > 0.0) || !std::isfinite(pucs.radii[i])) { return; }
 		rMax = common::max2(rMax, pucs.radii[i]);
 	}
 	if (!(rMax > 0.0)) { return; }
@@ -627,7 +803,8 @@ void solve(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptim
 		CenterCoords output(1);
 		output[0][0] = 0.0;
 		output[0][1] = 0.0;
-		reportNewOptima(output, 2.0 * pucs.radii[0]);
+		const Coord side = 2.0 * pucs.radii[0];
+		if (std::isfinite(side)) { reportNewOptima(output, side); }
 		return;
 	}
 
@@ -639,23 +816,25 @@ void solve(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptim
 	common::Params pr;
 	common::Rng rng(seed);
 
-	common::Layout reported;
-	bool hasReported = false;
-	const std::function<void(const common::Layout&)> onImprove = [&](const common::Layout& l) {
-		if (!(l.s > 0.0)) { return; }
-		if (hasReported && (l.s <= reported.s * (1.0 + 1e-12))) { return; }
-		reported = l;
-		hasReported = true;
-		const Coord squareLen = rMax / l.s;
-		CenterCoords output(n);
+	auto verify = [&](const common::Layout& layout, CenterCoords& output) {
+		const Coord side = rMax / layout.s;
+		if (!(layout.s > 0.0) || !std::isfinite(side)) { return false; }
+		const Coord half = 0.5 * side;
+		output.resize(n);
 		for (int i = 0; i < n; ++i) {
-			output[i][0] = squareLen * (l.p[i][0] - 0.5);
-			output[i][1] = squareLen * (l.p[i][1] - 0.5);
+			for (int axis = 0; axis < 2; ++axis) {
+				output[i][axis] = side * (layout.p[i][axis] - 0.5);
+				if (!(std::fabs(output[i][axis]) <= half - pucs.radii[i])) { return false; }
+			}
+			for (int j = 0; j < i; ++j) {
+				const Coord dx = output[i][0] - output[j][0];
+				const Coord dy = output[i][1] - output[j][1];
+				if (!(std::hypot(dx, dy) >= pucs.radii[i] + pucs.radii[j])) { return false; }
+			}
 		}
-		reportNewOptima(output, squareLen);
+		return true;
 	};
-
-	basin::hop(a, rng, pr, restMilliSec, onImprove);
+	basin::hop(a, rng, pr, rMax, restMilliSec, verify, reportNewOptima);
 }
 
 } // namespace jtz
