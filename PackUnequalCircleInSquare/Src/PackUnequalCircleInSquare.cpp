@@ -98,6 +98,7 @@ struct Params {
 	int maxGrowthSegments;     // max growth segments of one compaction.
 	int stallLimit;            // stalled segments that terminate one compaction.
 	int restartLimit;          // continuous failures that trigger a restart.
+	int gapRestartLimit;       // unsuccessful gap searches that trigger a fresh restart.
 	int zeroEventLimit;        // consecutive zero time events that terminate a segment.
 	long long timeMarginMs;    // reserved part of the global time limit.
 	Coord acceptTol;           // relative side-length tolerance for acceptance.
@@ -108,7 +109,7 @@ struct Params {
 		alphaBase(0.2), alphaMax(0.6), alphaFailStep(0.02), globalAlphaScale(0.6),
 		globalPerturbProb(0.5), perturbAttempts(8), kappa(0.05), mixDuration(2.0), segDuration(8.0),
 		eventPerCircle(40), maxGrowthSegments(24), stallLimit(3), restartLimit(30),
-		zeroEventLimit(64), timeMarginMs(30), acceptTol(1e-6), boundTol(1e-9) {}
+		gapRestartLimit(30), zeroEventLimit(64), timeMarginMs(30), acceptTol(1e-6), boundTol(1e-9) {}
 };
 
 } // namespace common
@@ -297,11 +298,202 @@ common::Layout tighten(const common::Layout& l, const std::vector<Coord>& a, Coo
 } // namespace geom
 
 
+// ------------------------------ fit : active contact system tightening -----------------------
+namespace fit {
+
+struct Term {
+	int type;     // 0 = circle pair, 1 = circle wall.
+	int i;
+	int j;        // pair: the other circle; wall: 0 left, 1 right, 2 bottom, 3 top.
+	Coord target; // a[i] + a[j] for a pair, a[i] for a wall.
+};
+
+inline Coord wallGapPos(const common::Positions& p, int i, int w) {
+	switch (w) {
+	case 0: return p[i][0];
+	case 1: return 1.0 - p[i][0];
+	case 2: return p[i][1];
+	default: return 1.0 - p[i][1];
+	}
+}
+
+// signed distance to wall `w` for the packed vector `x = [p0x, p0y, ..., s]`.
+inline Coord wallGapAt(const std::vector<Coord>& x, int i, int w, Coord& gx, Coord& gy) {
+	switch (w) {
+	case 0: gx = 1.0; gy = 0.0; return x[2 * i];
+	case 1: gx = -1.0; gy = 0.0; return 1.0 - x[2 * i];
+	case 2: gx = 0.0; gy = 1.0; return x[2 * i + 1];
+	default: gx = 0.0; gy = -1.0; return 1.0 - x[2 * i + 1];
+	}
+}
+
+// Gaussian elimination with partial pivoting, solving `H * b = b` in place.
+bool solveLinear(std::vector<Coord>& H, int dim, std::vector<Coord>& b) {
+	for (int col = 0; col < dim; ++col) {
+		int pivot = col;
+		for (int r = col + 1; r < dim; ++r) {
+			if (std::fabs(H[r * dim + col]) > std::fabs(H[pivot * dim + col])) { pivot = r; }
+		}
+		if (!(std::fabs(H[pivot * dim + col]) > 0.0)) { return false; }
+		if (pivot != col) {
+			for (int k = col; k < dim; ++k) { std::swap(H[col * dim + k], H[pivot * dim + k]); }
+			std::swap(b[col], b[pivot]);
+		}
+		const Coord d = H[col * dim + col];
+		for (int r = col + 1; r < dim; ++r) {
+			const Coord f = H[r * dim + col] / d;
+			if (f == 0.0) { continue; }
+			for (int k = col; k < dim; ++k) { H[r * dim + k] -= f * H[col * dim + k]; }
+			b[r] -= f * b[col];
+		}
+	}
+	for (int r = dim - 1; r >= 0; --r) {
+		Coord sum = b[r];
+		for (int k = r + 1; k < dim; ++k) { sum -= H[r * dim + k] * b[k]; }
+		b[r] = sum / H[r * dim + r];
+	}
+	return true;
+}
+
+// Build the near-critical contact system and minimize its residuals over (centers, scale)
+// with damped Gauss-Newton. `tol` is the absolute gap that makes a constraint active.
+Coord refine(common::Layout& layout, const std::vector<Coord>& a, Coord tol,
+	const TimeLeft& restMilliSec, int maxIter)
+{
+	const int n = static_cast<int>(a.size());
+	Coord bestS = geom::capScale(layout.p, a);
+	if (!(bestS > 0.0) || n <= 1) { return bestS; }
+
+	std::vector<Term> terms;
+	for (int i = 0; i < n; ++i) {
+		int w = 0;
+		Coord nearest = wallGapPos(layout.p, i, 0);
+		for (int k = 1; k < 4; ++k) {
+			const Coord d = wallGapPos(layout.p, i, k);
+			if (d < nearest) { nearest = d; w = k; }
+		}
+		if (nearest - bestS * a[i] <= tol) {
+			Term t; t.type = 1; t.i = i; t.j = w; t.target = a[i];
+			terms.push_back(t);
+		}
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = layout.p[i][0] - layout.p[j][0];
+			const Coord dy = layout.p[i][1] - layout.p[j][1];
+			const Coord d = std::sqrt(dx * dx + dy * dy);
+			if (d - bestS * (a[i] + a[j]) <= tol) {
+				Term t; t.type = 0; t.i = i; t.j = j; t.target = a[i] + a[j];
+				terms.push_back(t);
+			}
+		}
+	}
+	const int m = static_cast<int>(terms.size());
+	if (m == 0) { return bestS; }
+
+	const int dim = 2 * n + 1;
+	std::vector<Coord> x(dim), trial(dim);
+	for (int i = 0; i < n; ++i) { x[2 * i] = layout.p[i][0]; x[2 * i + 1] = layout.p[i][1]; }
+	x[2 * n] = bestS;
+
+	std::vector<Coord> residual(m), jac(static_cast<size_t>(m) * dim);
+	std::vector<Coord> H(static_cast<size_t>(dim) * dim), g(dim), step(dim);
+	Coord lambda = 1e-8;
+	Coord bestCap = bestS;
+	common::Positions bestP = layout.p;
+
+	for (int iter = 0; iter < maxIter && restMilliSec() > 0; ++iter) {
+		Coord norm2 = 0.0;
+		for (int k = 0; k < m; ++k) {
+			const Term& t = terms[k];
+			const size_t base = static_cast<size_t>(k) * dim;
+			for (int q = 0; q < dim; ++q) { jac[base + q] = 0.0; }
+			if (t.type == 0) {
+				const Coord dx = x[2 * t.i] - x[2 * t.j];
+				const Coord dy = x[2 * t.i + 1] - x[2 * t.j + 1];
+				const Coord d = std::sqrt(dx * dx + dy * dy);
+				residual[k] = d - x[2 * n] * t.target;
+				if (d > 0.0) {
+					const Coord nx = dx / d, ny = dy / d;
+					jac[base + 2 * t.i] = nx;
+					jac[base + 2 * t.i + 1] = ny;
+					jac[base + 2 * t.j] = -nx;
+					jac[base + 2 * t.j + 1] = -ny;
+				}
+				jac[base + 2 * n] = -t.target;
+			} else {
+				Coord gx, gy;
+				const Coord h = wallGapAt(x, t.i, t.j, gx, gy);
+				residual[k] = h - x[2 * n] * t.target;
+				jac[base + 2 * t.i] = gx;
+				jac[base + 2 * t.i + 1] = gy;
+				jac[base + 2 * n] = -t.target;
+			}
+			norm2 += residual[k] * residual[k];
+		}
+		if (norm2 <= 1e-30) { break; }
+
+		for (int r = 0; r < dim; ++r) {
+			for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(r) * dim + c] = 0.0; }
+			g[r] = 0.0;
+		}
+		for (int k = 0; k < m; ++k) {
+			const size_t base = static_cast<size_t>(k) * dim;
+			for (int r = 0; r < dim; ++r) {
+				const Coord jr = jac[base + r];
+				if (jr == 0.0) { continue; }
+				g[r] += jr * residual[k];
+				for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(r) * dim + c] += jr * jac[base + c]; }
+			}
+		}
+		for (int r = 0; r < dim; ++r) {
+			H[static_cast<size_t>(r) * dim + r] += lambda;
+			step[r] = -g[r];
+		}
+		if (!solveLinear(H, dim, step)) { break; }
+
+		for (int r = 0; r < dim; ++r) { trial[r] = x[r] + step[r]; }
+		if (!(trial[2 * n] > 0.0)) { lambda *= 10.0; continue; }
+
+		Coord trialNorm2 = 0.0;
+		for (int k = 0; k < m; ++k) {
+			const Term& t = terms[k];
+			Coord r;
+			if (t.type == 0) {
+				const Coord dx = trial[2 * t.i] - trial[2 * t.j];
+				const Coord dy = trial[2 * t.i + 1] - trial[2 * t.j + 1];
+				r = std::sqrt(dx * dx + dy * dy) - trial[2 * n] * t.target;
+			} else {
+				Coord gx, gy;
+				r = wallGapAt(trial, t.i, t.j, gx, gy) - trial[2 * n] * t.target;
+			}
+			trialNorm2 += r * r;
+		}
+
+		if (trialNorm2 < norm2) {
+			x = trial;
+			lambda = common::max2(lambda * 0.3, 1e-14);
+			common::Positions q(n);
+			for (int i = 0; i < n; ++i) { q[i][0] = x[2 * i]; q[i][1] = x[2 * i + 1]; }
+			const Coord cap = geom::capScale(q, a);
+			if (cap > bestCap) { bestCap = cap; bestP = q; }
+		} else {
+			lambda *= 10.0;
+			if (lambda > 1e6) { break; }
+		}
+	}
+
+	if (bestCap > bestS) { layout.p = bestP; }
+	return bestCap;
+}
+
+} // namespace fit
+
+
 // ------------------------------ collision : event driven billiards ---------------------------
 namespace collision {
 
 const Coord TimeEps = 1e-12;        // tolerance of a non negative event time.
 const Coord RateEps = 1e-12;        // closing rate threshold of a contact.
+const Coord BoxEps = 1e-9;          // conservative margin of a swept box around a moving circle.
 const Coord TouchEps = 1e-9;        // gap tolerance of a contact.
 const Coord PenetrationTol = 1e-6;  // penetration that aborts a segment.
 const Coord CoincidentDist = 1e-12; // centers closer than this are treated as coincident.
@@ -436,7 +628,7 @@ void buildPairs(const Sim& sim, const std::vector<Coord>& a, Coord g, Coord hori
 		const Coord x = sim.p[i][0], y = sim.p[i][1];
 		const Coord endX = x + horizon * sim.v[i][0];
 		const Coord endY = y + horizon * sim.v[i][1];
-		const Coord radius = a[i] * endScale + TouchEps;
+		const Coord radius = a[i] * endScale + BoxEps;
 		boxes[i] = {common::min2(x, endX) - radius, common::max2(x, endX) + radius,
 			common::min2(y, endY) - radius, common::max2(y, endY) + radius, i};
 	}
@@ -731,6 +923,14 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		report(output, side);
 		return true;
 	};
+	// Tighten every candidate before it is compared, so that layouts which only become
+	// competitive after removing their residual gap are not discarded.
+	auto tighten = [&](common::Layout& layout) {
+		if (restMilliSec() <= 0 || a.size() > 32) { return; }
+		const int iterations = (a.size() <= 16) ? 4 : 2;
+		const Coord cap = fit::refine(layout, a, 1e-6, restMilliSec, iterations);
+		if (cap > layout.s) { layout.s = cap * (1.0 - 1e-15); }
+	};
 	report(output, rMax / base.s);
 	if (restMilliSec() > pr.timeMarginMs && best.s < sMax * (1.0 - pr.boundTol)) {
 		const common::Layout initial = compact(base, a, rng, pr, sMax, restMilliSec, true);
@@ -743,12 +943,15 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	int failures = 0;
 	int accepted = 0;
 	int rejected = 0;
+	int gapIdle = 0;
 	bool useGap = false;
 	Coord theta = pr.thetaInitial;
 	while (restMilliSec() > pr.timeMarginMs && best.s < sMax * (1.0 - pr.boundTol)) {
-		if (failures >= pr.restartLimit) {
+		if (failures >= pr.restartLimit || gapIdle >= pr.gapRestartLimit) {
+			// gap jumps stopped paying off: start a new search from a fresh layout.
 			const common::Layout start = geom::restartLayout(a, rng, 0.9 * best.s, restMilliSec);
-			const common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, true);
+			common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, true);
+			tighten(candidate);
 			if (verify(candidate, output)) {
 				current = candidate;
 				updateBest(candidate);
@@ -759,6 +962,7 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 				current = best;
 			}
 			failures = accepted = rejected = 0;
+			gapIdle = 0;
 			useGap = false;
 			theta = pr.thetaInitial;
 			continue;
@@ -767,7 +971,8 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		common::Layout start = shrinkLayout(current, failures, pr);
 		const bool jumped = useGap && geom::jumpToGap(start, current, a, rng, restMilliSec);
 		if (!jumped) { start = randomPerturb(current, start, a, rng, failures, pr, restMilliSec); }
-		const common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, !jumped);
+		common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, !jumped);
+		tighten(candidate);
 		if (verify(candidate, output)) {
 			const Coord delta = current.s / candidate.s - 1.0;
 			const bool boundedWorsening = pr.allowWorsening && delta > pr.acceptTol && delta <= theta
@@ -782,12 +987,28 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 			theta = common::max2(pr.thetaMin, common::min2(theta, pr.thetaMax));
 			if (updateBest(candidate)) {
 				failures = 0;
+				gapIdle = 0;
 				useGap = jumped;
 				continue;
 			}
 		}
+		if (jumped) { ++gapIdle; }
 		++failures;
 		useGap = !useGap;
+	}
+
+	// Solve the active contact system of the best layout to remove the residual gap.
+	if (restMilliSec() > 0) {
+		common::Layout fitted = best;
+		const int maxIter = (a.size() <= 32) ? 8 : 4;
+		const Coord cap = fit::refine(fitted, a, 1e-6, restMilliSec, maxIter);
+		if (cap > best.s * (1.0 + 1e-15)) {
+			fitted.s = cap * (1.0 - 1e-15);
+			if (verify(fitted, output)) {
+				best = fitted;
+				report(output, rMax / best.s);
+			}
+		}
 	}
 }
 
@@ -878,7 +1099,15 @@ void solvePackUnequalCircleInSquare(const PackUnequalCircleInSquare& pucs, Repor
 		hasOutput = true;
 		return reportNewOptima(output, objVal);
 	}, restMilliSec, seed);
-	if (hasOutput) { draw(pucs, bestOutput); }
+	if (hasOutput) {
+		// keep every run instead of overwriting one fixed file.
+		Coord radiusSum = 0.0;
+		for (CircleId c = 0; c < pucs.circleNum; ++c) { radiusSum += pucs.radii[c]; }
+		const std::string path = std::string("peccp_n") + std::to_string(pucs.circleNum)
+			+ "_r" + std::to_string(static_cast<long long>(radiusSum * 1000000.0))
+			+ "_seed" + std::to_string(seed) + ".html";
+		draw(pucs, bestOutput, path);
+	}
 #else
 	jtz::solve(pucs, reportNewOptima, restMilliSec, seed);
 #endif // SZX_LOCAL_DEBUG
