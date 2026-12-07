@@ -283,3 +283,9 @@ Results/
 # Evaluation reports (quicktest_*/fulltest_*) and background run logs
 /Test/
 /logs/
+
+# Generated SVG/HTML visualizations (SZX_LOCAL_DEBUG builds write peccp_*.html)
+*.html
+
+# Paper drafts, PDFs and translations (kept out of the SDK tree)
+/paper/
