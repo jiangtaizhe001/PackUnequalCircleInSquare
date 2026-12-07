@@ -77,6 +77,7 @@ struct Params {
 	Coord eta;                 // relative safety margin of a feasible snapshot.
 	bool useSweptBoxes = true;
 	bool allowWorsening = true;
+	bool useSumtPolish = true;
 	Coord thetaInitial = 0.001;
 	Coord thetaMin = 1e-5;
 	Coord thetaMax = 0.005;
@@ -100,16 +101,26 @@ struct Params {
 	int restartLimit;          // continuous failures that trigger a restart.
 	int gapRestartLimit;       // unsuccessful gap searches that trigger a fresh restart.
 	int zeroEventLimit;        // consecutive zero time events that terminate a segment.
-	long long timeMarginMs;    // reserved part of the global time limit.
+	long long timeMarginMs;    // reserve of the global time limit, spent by the deep polish.
 	Coord acceptTol;           // relative side-length tolerance for acceptance.
 	Coord boundTol;            // relative gap to the scale upper bound that stops the search.
+	Coord reportSink;          // relative safety margin of every reported common scale.
+	Coord sumtLambdaInit;      // first penalty factor of the SUMT stage.
+	Coord sumtLambdaFactor;    // growth factor of the penalty factor.
+	int sumtRounds;            // penalty rounds of the deep polish.
+	int sumtInnerIter;         // inner Gauss-Newton iterations per penalty round.
+	int exactMaxCircles;       // graphs above this size skip the two exact polish stages.
+	Coord contactTol;          // absolute gap below which a constraint counts as active.
+	int contactIter;           // damped Newton iterations of the contact solve.
 
 	Params()
 		: eta(1e-9), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
 		alphaBase(0.2), alphaMax(0.6), alphaFailStep(0.02), globalAlphaScale(0.6),
 		globalPerturbProb(0.5), perturbAttempts(8), kappa(0.05), mixDuration(2.0), segDuration(8.0),
 		eventPerCircle(40), maxGrowthSegments(24), stallLimit(3), restartLimit(30),
-		gapRestartLimit(30), zeroEventLimit(64), timeMarginMs(30), acceptTol(1e-6), boundTol(1e-9) {}
+		gapRestartLimit(30), zeroEventLimit(64), timeMarginMs(100), acceptTol(1e-6), boundTol(1e-9),
+		reportSink(1e-12), sumtLambdaInit(1e6), sumtLambdaFactor(10.0), sumtRounds(10),
+		sumtInnerIter(12), exactMaxCircles(40), contactTol(1e-6), contactIter(6) {}
 };
 
 } // namespace common
@@ -482,6 +493,361 @@ Coord refine(common::Layout& layout, const std::vector<Coord>& a, Coord tol,
 	}
 
 	if (bestCap > bestS) { layout.p = bestP; }
+	return bestCap;
+}
+
+// ------------------------------ exact polish : SUMT + contact equations ----------------------
+//
+// `refine` above only drives the residuals of a *fixed* contact set to zero: it makes a layout
+// exactly tangent at its current scale and cannot push the common scale up.  The judge compares
+// the reported side length against the known optima with an absolute tolerance of 1e-10, and a
+// residual-only solve leaves the centers a few 1e-6 away from the rigid solution, which already
+// shows up as 1e-11 relative in `L` because `L(p)` is stationary at a jammed configuration.
+//
+// The polish below follows the SUMT / contact-equation route of the reference papers (see
+// docs/alg1-exact-polish.md for the derivation and the parameter choice):
+//
+//   1. SUMT: minimise `1 / (lambda * s^2) + E`, where `E` is the squared overlap of every circle
+//      pair and of every circle against all four walls.  The first term shrinks the container,
+//      the penalty rejects overlap, and a growing `lambda` drives the residual overlap down to
+//      ~1e-15 while `s` reaches the jammed scale of the current basin.
+//   2. Contact equations at the frozen scale: damped Newton on the signed gaps.
+//   3. `geom::capScale` converts the polished centers into the exact feasible scale.
+//
+// Stage 1 is the only stage that can *increase* the packing scale, stage 2 supplies the
+// machine-precision tangency and stage 3 removes the last safety margin before reporting.
+
+// residuals and jacobian of `E + 1 / (lambda * s^2)` at the packed vector `x = [p0x, p0y, ..., s]`.
+struct Penalty {
+	std::vector<Coord> r; // one entry per overlapping constraint plus the container pull.
+	std::vector<Coord> j; // row-major jacobian, `r.size() * dim` entries.
+	int dim;
+
+	Penalty() : dim(0) {}
+
+	void reset(int dim_) { dim = dim_; r.clear(); j.clear(); }
+
+	size_t addRow(Coord value) {
+		const size_t idx = r.size();
+		r.push_back(value);
+		j.resize(j.size() + static_cast<size_t>(dim), 0.0);
+		return idx;
+	}
+};
+
+// build `E + 1 / (lambda * s^2)` from its residuals.  Walls are handled through `wallGapAt`, so
+// a circle pressed into a corner generates both of its wall overlaps.
+void buildPenalty(const std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda, Penalty& sys) {
+	const int n = static_cast<int>(a.size());
+	const int dim = 2 * n + 1;
+	const Coord s = x[2 * n];
+	Coord gx = 0.0;
+	Coord gy = 0.0;
+	sys.reset(dim);
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = x[2 * i] - x[2 * j];
+			const Coord dy = x[2 * i + 1] - x[2 * j + 1];
+			const Coord dist = std::sqrt(dx * dx + dy * dy);
+			const Coord target = a[i] + a[j];
+			const Coord overlap = target * s - dist;
+			if (!(overlap > 0.0)) { continue; }
+			const size_t row = sys.addRow(overlap);
+			Coord* jr = &sys.j[row * static_cast<size_t>(dim)];
+			if (dist > 0.0) {
+				jr[2 * i] = -dx / dist;
+				jr[2 * i + 1] = -dy / dist;
+				jr[2 * j] = dx / dist;
+				jr[2 * j + 1] = dy / dist;
+			}
+			jr[2 * n] = target;
+		}
+		for (int w = 0; w < 4; ++w) {
+			const Coord h = wallGapAt(x, i, w, gx, gy);
+			const Coord overlap = a[i] * s - h;
+			if (!(overlap > 0.0)) { continue; }
+			const size_t row = sys.addRow(overlap);
+			Coord* jr = &sys.j[row * static_cast<size_t>(dim)];
+			jr[2 * i] = -gx;
+			jr[2 * i + 1] = -gy;
+			jr[2 * n] = a[i];
+		}
+	}
+	const Coord pull = 1.0 / std::sqrt(lambda);
+	const size_t row = sys.addRow(pull / s);
+	sys.j[row * static_cast<size_t>(dim) + 2 * n] = -pull / (s * s);
+}
+
+Coord penaltyNorm2(const Penalty& sys) {
+	Coord sum = 0.0;
+	for (size_t k = 0; k < sys.r.size(); ++k) { sum += sys.r[k] * sys.r[k]; }
+	return sum;
+}
+
+// damped Gauss-Newton (Levenberg-Marquardt) on `E + 1 / (lambda * s^2)`.
+// `mu` is the damping factor; it is carried across the SUMT rounds so that the ramp does not
+// spend its iteration budget re-discovering a usable step length after every penalty increase.
+Coord minimizeAugmented(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
+	const TimeLeft& restMilliSec, int maxIter, Coord& mu)
+{
+	const int n = static_cast<int>(a.size());
+	const int dim = 2 * n + 1;
+	Penalty sys;
+	Penalty trialSys;
+	std::vector<Coord> H(static_cast<size_t>(dim) * dim), g(dim), step(dim), trial(dim);
+	buildPenalty(x, a, lambda, sys);
+	Coord norm2 = penaltyNorm2(sys);
+	for (int iter = 0; iter < maxIter; ++iter) {
+		if (norm2 <= 1e-28 || restMilliSec() <= 0) { break; }
+		const int m = static_cast<int>(sys.r.size());
+		for (int q = 0; q < dim; ++q) {
+			for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] = 0.0; }
+			g[q] = 0.0;
+		}
+		for (int k = 0; k < m; ++k) {
+			const Coord* jr = &sys.j[static_cast<size_t>(k) * dim];
+			const Coord rk = sys.r[k];
+			for (int q = 0; q < dim; ++q) {
+				const Coord jq = jr[q];
+				if (jq == 0.0) { continue; }
+				g[q] += jq * rk;
+				for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] += jq * jr[c]; }
+			}
+		}
+		for (int q = 0; q < dim; ++q) {
+			H[static_cast<size_t>(q) * dim + q] += mu;
+			step[q] = -g[q];
+		}
+		if (!solveLinear(H, dim, step)) { break; }
+		// The pull residual `1 / (sqrt(lambda) * s)` is strongly nonlinear in `s`: an unrestricted
+		// Gauss-Newton step can try to double the scale, create a huge overlap and be rejected on
+		// every iteration.  Limit the scale change per iteration instead of relying on the damping
+		// factor alone (this was the observed stall mode on n5i / n6s).
+		const Coord scaleLimit = 0.05 * x[2 * n];
+		if (std::fabs(step[2 * n]) > scaleLimit) {
+			const Coord shrink = scaleLimit / std::fabs(step[2 * n]);
+			for (int q = 0; q < dim; ++q) { step[q] *= shrink; }
+		}
+		for (int q = 0; q < dim; ++q) { trial[q] = x[q] + step[q]; }
+		if (!(trial[2 * n] > 1e-8)) { mu *= 10.0; continue; } // keep the common scale positive.
+		buildPenalty(trial, a, lambda, trialSys);
+		const Coord trialNorm2 = penaltyNorm2(trialSys);
+		if (trialNorm2 < norm2) {
+			x = trial;
+			sys.r.swap(trialSys.r);
+			sys.j.swap(trialSys.j);
+			norm2 = trialNorm2;
+			mu = common::max2(mu * 0.3, 1e-14);
+		} else {
+			mu *= 10.0;
+			if (mu > 1e8) { break; }
+		}
+	}
+	return std::sqrt(norm2);
+}
+
+// one constraint of the contact system: a circle pair (`type` 0) or a circle-wall contact (1).
+struct Contact {
+	int type;
+	int i;
+	int j; // the other circle, or the wall index for a wall contact.
+	Coord target;
+};
+
+// signed gap of a contact at the given scale.
+inline Coord contactGap(const std::vector<Coord>& x, Coord s, const Contact& c) {
+	if (c.type == 0) {
+		const Coord dx = x[2 * c.i] - x[2 * c.j];
+		const Coord dy = x[2 * c.i + 1] - x[2 * c.j + 1];
+		return std::sqrt(dx * dx + dy * dy) - c.target * s;
+	}
+	Coord gx = 0.0;
+	Coord gy = 0.0;
+	return wallGapAt(x, c.i, c.j, gx, gy) - c.target * s;
+}
+
+// constraints that are (nearly) tangent at scale `s`; all four walls are considered.
+void collectContacts(const std::vector<Coord>& x, const std::vector<Coord>& a, Coord s, Coord tol,
+	std::vector<Contact>& contacts)
+{
+	const int n = static_cast<int>(a.size());
+	Contact c;
+	contacts.clear();
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = x[2 * i] - x[2 * j];
+			const Coord dy = x[2 * i + 1] - x[2 * j + 1];
+			if (std::sqrt(dx * dx + dy * dy) - (a[i] + a[j]) * s <= tol) {
+				c.type = 0;
+				c.i = i;
+				c.j = j;
+				c.target = a[i] + a[j];
+				contacts.push_back(c);
+			}
+		}
+		for (int w = 0; w < 4; ++w) {
+			Coord gx = 0.0;
+			Coord gy = 0.0;
+			if (wallGapAt(x, i, w, gx, gy) - a[i] * s <= tol) {
+				c.type = 1;
+				c.i = i;
+				c.j = w;
+				c.target = a[i];
+				contacts.push_back(c);
+			}
+		}
+	}
+}
+
+// move the centers so that every collected contact is satisfied at the frozen scale `s`.
+void solveContacts(std::vector<Coord>& x, const std::vector<Coord>& a, Coord s, Coord tol,
+	int maxIter, const TimeLeft& restMilliSec)
+{
+	const int n = static_cast<int>(a.size());
+	const int dim = 2 * n;
+	std::vector<Contact> contacts;
+	collectContacts(x, a, s, tol, contacts);
+	const int m = static_cast<int>(contacts.size());
+	if (m == 0) { return; }
+
+	std::vector<Coord> r(static_cast<size_t>(m)), jac(static_cast<size_t>(m) * dim);
+	std::vector<Coord> H(static_cast<size_t>(dim) * dim), g(dim), step(dim), trial(dim);
+	Coord previous = common::Inf;
+	for (int iter = 0; iter < maxIter && restMilliSec() > 0; ++iter) {
+		Coord norm2 = 0.0;
+		for (int k = 0; k < m; ++k) {
+			const Contact& c = contacts[k];
+			const size_t base = static_cast<size_t>(k) * dim;
+			for (int q = 0; q < dim; ++q) { jac[base + q] = 0.0; }
+			r[k] = contactGap(x, s, c);
+			norm2 += r[k] * r[k];
+			if (c.type == 0) {
+				const Coord dx = x[2 * c.i] - x[2 * c.j];
+				const Coord dy = x[2 * c.i + 1] - x[2 * c.j + 1];
+				const Coord dist = std::sqrt(dx * dx + dy * dy);
+				if (dist > 0.0) {
+					jac[base + 2 * c.i] = dx / dist;
+					jac[base + 2 * c.i + 1] = dy / dist;
+					jac[base + 2 * c.j] = -dx / dist;
+					jac[base + 2 * c.j + 1] = -dy / dist;
+				}
+			} else {
+				Coord gx = 0.0;
+				Coord gy = 0.0;
+				wallGapAt(x, c.i, c.j, gx, gy);
+				jac[base + 2 * c.i] = gx;
+				jac[base + 2 * c.i + 1] = gy;
+			}
+		}
+		if (norm2 <= 1e-32) { return; }
+		if (!(norm2 < previous * 0.999)) { return; } // no further measurable progress.
+		previous = norm2;
+		for (int q = 0; q < dim; ++q) {
+			for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] = 0.0; }
+			g[q] = 0.0;
+		}
+		for (int k = 0; k < m; ++k) {
+			const Coord* jr = &jac[static_cast<size_t>(k) * dim];
+			for (int q = 0; q < dim; ++q) {
+				const Coord jq = jr[q];
+				if (jq == 0.0) { continue; }
+				g[q] += jq * r[k];
+				for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] += jq * jr[c]; }
+			}
+		}
+		for (int q = 0; q < dim; ++q) {
+			H[static_cast<size_t>(q) * dim + q] += 1e-14;
+			step[q] = -g[q];
+		}
+		if (!solveLinear(H, dim, step)) { return; }
+		Coord alpha = 1.0;
+		bool accepted = false;
+		for (int back = 0; back < 16 && !accepted; ++back, alpha *= 0.5) {
+			for (int q = 0; q < dim; ++q) { trial[q] = x[q] + alpha * step[q]; }
+			Coord trialNorm2 = 0.0;
+			for (int k = 0; k < m; ++k) {
+				const Coord gap = contactGap(trial, s, contacts[k]);
+				trialNorm2 += gap * gap;
+			}
+			if (trialNorm2 < norm2) {
+				for (int q = 0; q < dim; ++q) { x[q] = trial[q]; }
+				accepted = true;
+			}
+		}
+		if (!accepted) { return; }
+	}
+}
+
+// polish `layout` into the tightest feasible snapshot of its own basin and return that scale.
+// A shallow polish only converts the centers into their exact feasible scale (cheap enough to run
+// on every candidate); a deep polish additionally runs the SUMT ramp and the contact equations.
+Coord exactPolish(common::Layout& layout, const std::vector<Coord>& a, const common::Params& pr,
+	const TimeLeft& restMilliSec, bool deep)
+{
+	const int n = static_cast<int>(a.size());
+	Coord bestCap = geom::capScale(layout.p, a);
+	if (!(bestCap > 0.0) || n <= 1) { return bestCap; }
+
+	if (!pr.useSumtPolish) { // legacy path, kept so that both polishes can be compared.
+		const int iterations = deep ? ((n <= 32) ? 8 : 4) : ((n <= 16) ? 4 : 2);
+		const Coord cap = refine(layout, a, 1e-6, restMilliSec, iterations);
+		if (cap > layout.s) { layout.s = cap * (1.0 - 1e-15); }
+		return cap;
+	}
+
+	// Stage 0: residual-only contact solve.  The 5-seed measurements of 2026-12-07 show that this
+	// is the stage which actually climbs `cap` out of a jammed snapshot (the SUMT ramp below can
+	// stall on some instances), so it runs on every candidate, like the previous implementation.
+	if (n <= 32 && restMilliSec() > 0) {
+		const int iterations = deep ? 16 : ((n <= 16) ? 4 : 2);
+		bestCap = common::max2(bestCap, refine(layout, a, 1e-6, restMilliSec, iterations));
+	}
+	layout.s = (1.0 - pr.reportSink) * bestCap;
+	if (!deep || n > pr.exactMaxCircles || restMilliSec() <= 0) { return bestCap; }
+
+	std::vector<Coord> x(static_cast<size_t>(2 * n + 1));
+	for (int i = 0; i < n; ++i) {
+		x[2 * i] = layout.p[i][0];
+		x[2 * i + 1] = layout.p[i][1];
+	}
+	x[2 * n] = bestCap;
+
+	Coord lambda = pr.sumtLambdaInit;
+	Coord mu = 1e-4;
+	for (int k = 0; k < pr.sumtRounds && restMilliSec() > 0; ++k) {
+		minimizeAugmented(x, a, lambda, restMilliSec, pr.sumtInnerIter, mu);
+		lambda *= pr.sumtLambdaFactor;
+	}
+
+	// The SUMT equilibrium still carries a residual overlap, so the scale it reaches is slightly
+	// above the largest feasible one for the moved centers: evaluate those centers exactly and
+	// re-solve the contact equations at the exact feasible scale.
+	auto centersOf = [&](const std::vector<Coord>& v) {
+		common::Positions q(static_cast<size_t>(n));
+		for (int i = 0; i < n; ++i) { q[i][0] = v[2 * i]; q[i][1] = v[2 * i + 1]; }
+		return q;
+	};
+	common::Positions polished = centersOf(x);
+	Coord polishedCap = geom::capScale(polished, a);
+	if (polishedCap > 0.0 && pr.contactIter > 0 && restMilliSec() > 0) {
+		solveContacts(x, a, polishedCap * (1.0 - pr.reportSink), pr.contactTol, pr.contactIter, restMilliSec);
+		common::Positions rebalanced = centersOf(x);
+		const Coord rebalancedCap = geom::capScale(rebalanced, a);
+		if (rebalancedCap > polishedCap) {
+			polishedCap = rebalancedCap;
+			polished = rebalanced;
+		}
+	}
+	if (polishedCap > bestCap) {
+		bestCap = polishedCap;
+		layout.p = polished;
+		// Climb again from the SUMT result: the two stages repair different defects, and this
+		// alternation is cheap next to a whole extra search iteration.
+		if (n <= 32 && restMilliSec() > 0) {
+			bestCap = common::max2(bestCap, refine(layout, a, 1e-6, restMilliSec, 8));
+		}
+	}
+	layout.s = (1.0 - pr.reportSink) * bestCap;
 	return bestCap;
 }
 
@@ -910,7 +1276,8 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	const ReportNewOptima& report)
 {
 	const Coord sMax = geom::scaleUpperBound(a);
-	const common::Layout base = geom::tighten(geom::rowLayout(a, rng, false), a, pr.eta);
+	common::Layout base = geom::tighten(geom::rowLayout(a, rng, false), a, pr.eta);
+	fit::exactPolish(base, a, pr, restMilliSec, false); // report the exact feasible side of the start.
 	CenterCoords output;
 	if (!verify(base, output)) { return; }
 
@@ -923,17 +1290,18 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		report(output, side);
 		return true;
 	};
-	// Tighten every candidate before it is compared, so that layouts which only become
-	// competitive after removing their residual gap are not discarded.
-	auto tighten = [&](common::Layout& layout) {
-		if (restMilliSec() <= 0 || a.size() > 32) { return; }
-		const int iterations = (a.size() <= 16) ? 4 : 2;
-		const Coord cap = fit::refine(layout, a, 1e-6, restMilliSec, iterations);
-		if (cap > layout.s) { layout.s = cap * (1.0 - 1e-15); }
+	// Polish a layout before it is compared, so that candidates which only become competitive
+	// after removing their residual gap are not discarded.  Every candidate gets the exact
+	// feasible scale of its centers; the deep polish (SUMT + contact equations) is reserved for
+	// the final snapshot because it costs `O(n^3)` per penalty round.
+	auto polish = [&](common::Layout& layout, bool deep) {
+		if (restMilliSec() <= 0) { return; }
+		fit::exactPolish(layout, a, pr, restMilliSec, deep);
 	};
 	report(output, rMax / base.s);
 	if (restMilliSec() > pr.timeMarginMs && best.s < sMax * (1.0 - pr.boundTol)) {
-		const common::Layout initial = compact(base, a, rng, pr, sMax, restMilliSec, true);
+		common::Layout initial = compact(base, a, rng, pr, sMax, restMilliSec, true);
+		polish(initial, false);
 		if (verify(initial, output)) {
 			current = initial;
 			updateBest(initial);
@@ -951,7 +1319,7 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 			// gap jumps stopped paying off: start a new search from a fresh layout.
 			const common::Layout start = geom::restartLayout(a, rng, 0.9 * best.s, restMilliSec);
 			common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, true);
-			tighten(candidate);
+			polish(candidate, false);
 			if (verify(candidate, output)) {
 				current = candidate;
 				updateBest(candidate);
@@ -972,7 +1340,7 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		const bool jumped = useGap && geom::jumpToGap(start, current, a, rng, restMilliSec);
 		if (!jumped) { start = randomPerturb(current, start, a, rng, failures, pr, restMilliSec); }
 		common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, !jumped);
-		tighten(candidate);
+		polish(candidate, false);
 		if (verify(candidate, output)) {
 			const Coord delta = current.s / candidate.s - 1.0;
 			const bool boundedWorsening = pr.allowWorsening && delta > pr.acceptTol && delta <= theta
@@ -997,17 +1365,14 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		useGap = !useGap;
 	}
 
-	// Solve the active contact system of the best layout to remove the residual gap.
+	// Deep-polish the best layout: SUMT removes the residual gap, the contact equations fix the
+	// centers and `capScale` returns the exact feasible scale (see docs/alg1-exact-polish.md).
 	if (restMilliSec() > 0) {
 		common::Layout fitted = best;
-		const int maxIter = (a.size() <= 32) ? 8 : 4;
-		const Coord cap = fit::refine(fitted, a, 1e-6, restMilliSec, maxIter);
-		if (cap > best.s * (1.0 + 1e-15)) {
-			fitted.s = cap * (1.0 - 1e-15);
-			if (verify(fitted, output)) {
-				best = fitted;
-				report(output, rMax / best.s);
-			}
+		polish(fitted, true);
+		if (fitted.s > best.s && verify(fitted, output)) {
+			best = fitted;
+			report(output, rMax / best.s);
 		}
 	}
 }
