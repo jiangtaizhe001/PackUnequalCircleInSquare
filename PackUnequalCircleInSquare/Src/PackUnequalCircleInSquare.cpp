@@ -108,7 +108,8 @@ struct Params {
 	Coord sumtLambdaInit;      // first penalty factor of the SUMT stage.
 	Coord sumtLambdaFactor;    // growth factor of the penalty factor.
 	int sumtRounds;            // penalty rounds of the deep polish.
-	int sumtInnerIter;         // inner Gauss-Newton iterations per penalty round.
+	int sumtInnerIter;         // iteration cap of one penalty subproblem (a fuse, not the target).
+	Coord sumtGradTol;         // gradient tolerance that ends one penalty subproblem (papers use 1e-13).
 	int exactMaxCircles;       // graphs above this size skip the two exact polish stages.
 	Coord contactTol;          // absolute gap below which a constraint counts as active.
 	int contactIter;           // damped Newton iterations of the contact solve.
@@ -119,8 +120,8 @@ struct Params {
 		globalPerturbProb(0.5), perturbAttempts(8), kappa(0.05), mixDuration(2.0), segDuration(8.0),
 		eventPerCircle(40), maxGrowthSegments(24), stallLimit(3), restartLimit(30),
 		gapRestartLimit(30), zeroEventLimit(64), timeMarginMs(100), acceptTol(1e-6), boundTol(1e-9),
-		reportSink(1e-12), sumtLambdaInit(1e6), sumtLambdaFactor(10.0), sumtRounds(10),
-		sumtInnerIter(12), exactMaxCircles(40), contactTol(1e-6), contactIter(6) {}
+		reportSink(1e-13), sumtLambdaInit(1e6), sumtLambdaFactor(10.0), sumtRounds(10),
+		sumtInnerIter(60), sumtGradTol(1e-13), exactMaxCircles(40), contactTol(1e-6), contactIter(6) {}
 };
 
 } // namespace common
@@ -366,6 +367,52 @@ bool solveLinear(std::vector<Coord>& H, int dim, std::vector<Coord>& b) {
 	return true;
 }
 
+// Least squares `min ||A d - b||_2` by Householder QR; `A` is row-major (rows x cols), rows >= cols.
+// `A` and `b` are overwritten and `d` receives the solution.  Used to solve the stacked LM system
+// `[J; sqrt(mu) I] d = [-r; 0]` directly, instead of the normal equations `J^T J + mu I`, whose
+// condition number is the square of the one that actually matters.
+bool solveLeastSquares(std::vector<Coord>& A, int rows, int cols, std::vector<Coord>& b, std::vector<Coord>& d)
+{
+	std::vector<Coord> h(static_cast<size_t>(rows));
+	for (int col = 0; col < cols; ++col) {
+		Coord normX = 0.0;
+		for (int r = col; r < rows; ++r) {
+			const Coord v = A[static_cast<size_t>(r) * cols + col];
+			normX += v * v;
+		}
+		normX = std::sqrt(normX);
+		if (!(normX > 0.0)) { return false; } // a zero column means a rank-deficient model.
+		const Coord alpha = (A[static_cast<size_t>(col) * cols + col] > 0.0) ? -normX : normX;
+		Coord hNorm2 = 0.0;
+		for (int r = col; r < rows; ++r) {
+			h[r] = A[static_cast<size_t>(r) * cols + col];
+			if (r == col) { h[r] -= alpha; }
+			hNorm2 += h[r] * h[r];
+		}
+		if (!(hNorm2 > 0.0)) { return false; }
+		const Coord beta = 2.0 / hNorm2;
+		for (int c = col; c < cols; ++c) {
+			Coord dot = 0.0;
+			for (int r = col; r < rows; ++r) { dot += h[r] * A[static_cast<size_t>(r) * cols + c]; }
+			dot *= beta;
+			for (int r = col; r < rows; ++r) { A[static_cast<size_t>(r) * cols + c] -= dot * h[r]; }
+		}
+		Coord dotB = 0.0;
+		for (int r = col; r < rows; ++r) { dotB += h[r] * b[r]; }
+		dotB *= beta;
+		for (int r = col; r < rows; ++r) { b[r] -= dotB * h[r]; }
+	}
+	d.assign(static_cast<size_t>(cols), 0.0);
+	for (int r = cols - 1; r >= 0; --r) {
+		Coord sum = b[r];
+		for (int c = r + 1; c < cols; ++c) { sum -= A[static_cast<size_t>(r) * cols + c] * d[c]; }
+		const Coord diag = A[static_cast<size_t>(r) * cols + r];
+		if (!(std::fabs(diag) > 0.0)) { return false; }
+		d[r] = sum / diag;
+	}
+	return true;
+}
+
 // Build the near-critical contact system and minimize its residuals over (centers, scale)
 // with damped Gauss-Newton. `tol` is the absolute gap that makes a constraint active.
 Coord refine(common::Layout& layout, const std::vector<Coord>& a, Coord tol,
@@ -585,60 +632,86 @@ Coord penaltyNorm2(const Penalty& sys) {
 }
 
 // damped Gauss-Newton (Levenberg-Marquardt) on `E + 1 / (lambda * s^2)`.
-// `mu` is the damping factor; it is carried across the SUMT rounds so that the ramp does not
-// spend its iteration budget re-discovering a usable step length after every penalty increase.
+//
+// The step solves the stacked system `[J; sqrt(mu) I] d = [-r; 0]` by Householder QR, which is the
+// same LM model as `J^T J + mu I` but avoids squaring the condition number.  The loop stops when the
+// gradient `||J^T r||_inf` drops below `gradTol` (the tolerance the reference papers use for this
+// subproblem) instead of after a fixed number of iterations.  That distinction matters: measured on
+// 2026-12-14, the polished value of n6s/n6i keeps drifting with the iteration count (12 vs 24), which
+// means the subproblem was never actually solved.  `mu` is carried across the SUMT rounds so that the
+// ramp does not spend its budget re-discovering a usable step length after every penalty increase.
 Coord minimizeAugmented(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
-	const TimeLeft& restMilliSec, int maxIter, Coord& mu)
+	const TimeLeft& restMilliSec, int maxIter, Coord gradTol, Coord& mu)
 {
 	const int n = static_cast<int>(a.size());
 	const int dim = 2 * n + 1;
 	Penalty sys;
 	Penalty trialSys;
-	std::vector<Coord> H(static_cast<size_t>(dim) * dim), g(dim), step(dim), trial(dim);
+	std::vector<Coord> A;
+	std::vector<Coord> rhs;
+	std::vector<Coord> g(dim), step, trial(dim);
 	buildPenalty(x, a, lambda, sys);
 	Coord norm2 = penaltyNorm2(sys);
 	for (int iter = 0; iter < maxIter; ++iter) {
-		if (norm2 <= 1e-28 || restMilliSec() <= 0) { break; }
+		if (norm2 <= 1e-32 || restMilliSec() <= 0) { break; }
 		const int m = static_cast<int>(sys.r.size());
-		for (int q = 0; q < dim; ++q) {
-			for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] = 0.0; }
-			g[q] = 0.0;
-		}
+		for (int q = 0; q < dim; ++q) { g[q] = 0.0; }
 		for (int k = 0; k < m; ++k) {
 			const Coord* jr = &sys.j[static_cast<size_t>(k) * dim];
 			const Coord rk = sys.r[k];
-			for (int q = 0; q < dim; ++q) {
-				const Coord jq = jr[q];
-				if (jq == 0.0) { continue; }
-				g[q] += jq * rk;
-				for (int c = 0; c < dim; ++c) { H[static_cast<size_t>(q) * dim + c] += jq * jr[c]; }
-			}
+			for (int q = 0; q < dim; ++q) { g[q] += jr[q] * rk; }
 		}
-		for (int q = 0; q < dim; ++q) {
-			H[static_cast<size_t>(q) * dim + q] += mu;
-			step[q] = -g[q];
+		Coord gradMax = 0.0;
+		for (int q = 0; q < dim; ++q) { gradMax = common::max2(gradMax, std::fabs(g[q])); }
+		if (gradMax <= gradTol) { break; }
+		// stack `J` and `sqrt(mu) * I`, then solve the resulting least squares problem by QR.
+		const int rows = m + dim;
+		const Coord sqrtMu = std::sqrt(mu);
+		A.assign(static_cast<size_t>(rows) * dim, 0.0);
+		rhs.assign(static_cast<size_t>(rows), 0.0);
+		for (int k = 0; k < m; ++k) {
+			const Coord* jr = &sys.j[static_cast<size_t>(k) * dim];
+			for (int q = 0; q < dim; ++q) { A[static_cast<size_t>(k) * dim + q] = jr[q]; }
+			rhs[k] = -sys.r[k];
 		}
-		if (!solveLinear(H, dim, step)) { break; }
+		for (int q = 0; q < dim; ++q) { A[static_cast<size_t>(m + q) * dim + q] = sqrtMu; }
+		if (!solveLeastSquares(A, rows, dim, rhs, step)) {
+			mu *= 10.0;
+			if (mu > 1e8) { break; }
+			continue;
+		}
 		// The pull residual `1 / (sqrt(lambda) * s)` is strongly nonlinear in `s`: an unrestricted
 		// Gauss-Newton step can try to double the scale, create a huge overlap and be rejected on
-		// every iteration.  Limit the scale change per iteration instead of relying on the damping
-		// factor alone (this was the observed stall mode on n5i / n6s).
-		const Coord scaleLimit = 0.05 * x[2 * n];
+		// every iteration (the observed stall mode on n5i / n6s).  Limit the scale change only while
+		// the packing is still far from feasible; near the solution a full step is what converges.
+		const Coord pullResidual = sys.r.back(); // the last residual row is always the container pull.
+		const bool farFromFeasible = (norm2 - pullResidual * pullResidual) > 1e-10;
+		const Coord scaleLimit = (farFromFeasible ? 0.05 : 0.5) * x[2 * n];
 		if (std::fabs(step[2 * n]) > scaleLimit) {
 			const Coord shrink = scaleLimit / std::fabs(step[2 * n]);
 			for (int q = 0; q < dim; ++q) { step[q] *= shrink; }
 		}
-		for (int q = 0; q < dim; ++q) { trial[q] = x[q] + step[q]; }
-		if (!(trial[2 * n] > 1e-8)) { mu *= 10.0; continue; } // keep the common scale positive.
-		buildPenalty(trial, a, lambda, trialSys);
-		const Coord trialNorm2 = penaltyNorm2(trialSys);
-		if (trialNorm2 < norm2) {
-			x = trial;
-			sys.r.swap(trialSys.r);
-			sys.j.swap(trialSys.j);
-			norm2 = trialNorm2;
-			mu = common::max2(mu * 0.3, 1e-14);
-		} else {
+		// Backtracking on the residual norm: near the solution the quadratic model of the LM step can
+		// overshoot, and rejecting such a step outright would only inflate `mu`.
+		Coord alpha = 1.0;
+		bool accepted = false;
+		for (int ls = 0; ls < 12; ++ls) {
+			for (int q = 0; q < dim; ++q) { trial[q] = x[q] + alpha * step[q]; }
+			if (!(trial[2 * n] > 1e-8)) { alpha *= 0.5; continue; } // keep the common scale positive.
+			buildPenalty(trial, a, lambda, trialSys);
+			const Coord trialNorm2 = penaltyNorm2(trialSys);
+			if (trialNorm2 < norm2) {
+				x = trial;
+				sys.r.swap(trialSys.r);
+				sys.j.swap(trialSys.j);
+				norm2 = trialNorm2;
+				mu = common::max2(mu * 0.3, 1e-16);
+				accepted = true;
+				break;
+			}
+			alpha *= 0.5;
+		}
+		if (!accepted) {
 			mu *= 10.0;
 			if (mu > 1e8) { break; }
 		}
@@ -815,7 +888,7 @@ Coord exactPolish(common::Layout& layout, const std::vector<Coord>& a, const com
 	Coord lambda = pr.sumtLambdaInit;
 	Coord mu = 1e-4;
 	for (int k = 0; k < pr.sumtRounds && restMilliSec() > 0; ++k) {
-		minimizeAugmented(x, a, lambda, restMilliSec, pr.sumtInnerIter, mu);
+		minimizeAugmented(x, a, lambda, restMilliSec, pr.sumtInnerIter, pr.sumtGradTol, mu);
 		lambda *= pr.sumtLambdaFactor;
 	}
 
