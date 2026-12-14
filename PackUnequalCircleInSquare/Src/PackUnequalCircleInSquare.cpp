@@ -78,6 +78,7 @@ struct Params {
 	bool useSweptBoxes = true;
 	bool allowWorsening = true;
 	bool useSumtPolish = true;
+	bool useVoidMoves = true;   // mechanism E: analytic void jump, swap and cyclic shift.
 	Coord thetaInitial = 0.001;
 	Coord thetaMin = 1e-5;
 	Coord thetaMax = 0.005;
@@ -113,6 +114,10 @@ struct Params {
 	int exactMaxCircles;       // graphs above this size skip the two exact polish stages.
 	Coord contactTol;          // absolute gap below which a constraint counts as active.
 	int contactIter;           // damped Newton iterations of the contact solve.
+	Coord swapRadiusTol = 0.25; // swap only circles whose normalised radii differ by at most this.
+	Coord moveLossTol = 0.15;   // a discrete move must keep capScale >= (1-loss)*current.s.
+	int chainLimit = 5;         // longest contact chain rotated by the cyclic shift.
+	Coord voidShrinkTol = 0.15; // second void search at (1 - this) * scale when no void fits.
 
 	Params()
 		: eta(1e-9), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
@@ -308,6 +313,390 @@ common::Layout tighten(const common::Layout& l, const std::vector<Coord>& a, Coo
 }
 
 } // namespace geom
+
+
+// ------------------------------ moves : void-based discrete operators ------------------------
+// Mechanism E of docs/alg1-paper-mechanisms.md (Specht 2015): rebuild the contact graph, compute
+// the empty circle (void) tangent to three objects analytically, and move circles into those
+// voids.  Unlike `geom::jumpToGap`, which samples a grid, every destination here is an exact
+// tangent position; swap and the cyclic shift change which circle sits in which pocket and are
+// the only operators of the search that can change the contact topology directly.
+namespace moves {
+
+const Coord GapTol = 1e-6;      // two objects closer than this are in contact (unit-square units).
+const Coord ClearTol = 1e-9;    // tolerance of the non-overlap test of a candidate void.
+const Coord MinVoidRadius = 1e-7;
+const Coord ResidualTol = 1e-7; // tangency residual accepted when a void is solved analytically.
+
+struct Void {
+	Coord2d c;
+	Coord r;
+};
+
+// distance from a point to wall `w` (0 left, 1 right, 2 bottom, 3 top) inside the unit square.
+inline Coord wallGap(const Coord2d& p, int w) {
+	switch (w) {
+	case 0: return p[0];
+	case 1: return 1.0 - p[0];
+	case 2: return p[1];
+	default: return 1.0 - p[1];
+	}
+}
+
+// frame in which wall `w` is the line u = 0, with v the coordinate along the wall.
+inline void toWallFrame(int w, const Coord2d& p, Coord& u, Coord& v) {
+	switch (w) {
+	case 0: u = p[0]; v = p[1]; break;
+	case 1: u = 1.0 - p[0]; v = p[1]; break;
+	case 2: u = p[1]; v = p[0]; break;
+	default: u = 1.0 - p[1]; v = p[0]; break;
+	}
+}
+inline Coord2d fromWallFrame(int w, Coord u, Coord v) {
+	Coord2d q;
+	switch (w) {
+	case 0: q = {{u, v}}; break;
+	case 1: q = {{1.0 - u, v}}; break;
+	case 2: q = {{v, u}}; break;
+	default: q = {{v, 1.0 - u}}; break;
+	}
+	return q;
+}
+
+// corner `c` = (left/right wall bit 0) x (bottom/top wall bit 1), both as distances to the corner.
+inline void toCornerFrame(int c, const Coord2d& p, Coord& u, Coord& v) {
+	u = (c & 1) ? (1.0 - p[0]) : p[0];
+	v = (c & 2) ? (1.0 - p[1]) : p[1];
+}
+inline Coord2d fromCornerFrame(int c, Coord u, Coord v) {
+	Coord2d q;
+	q[0] = (c & 1) ? (1.0 - u) : u;
+	q[1] = (c & 2) ? (1.0 - v) : v;
+	return q;
+}
+
+// real roots of A*x^2 + B*x + C = 0, larger first; returns the number of roots (0, 1 or 2).
+int quadraticRoots(Coord A, Coord B, Coord C, Coord& r1, Coord& r2) {
+	if (std::fabs(A) <= 1e-14) {
+		if (std::fabs(B) <= 1e-30) { return 0; }
+		r1 = r2 = -C / B;
+		return 1;
+	}
+	const Coord disc = B * B - 4.0 * A * C;
+	if (disc < 0.0) { return 0; }
+	const Coord sq = std::sqrt(disc);
+	r1 = (-B + sq) / (2.0 * A);
+	r2 = (-B - sq) / (2.0 * A);
+	if (r1 < r2) { const Coord t = r1; r1 = r2; r2 = t; }
+	return 2;
+}
+
+// circle externally tangent to three given circles (they need not be mutually tangent: the
+// contact graph allows a small gap).  Returns the inner (smallest positive) solution.
+bool tangentThree(const Coord2d& p1, Coord r1, const Coord2d& p2, Coord r2,
+	const Coord2d& p3, Coord r3, Coord2d& c, Coord& vr)
+{
+	// subtract equation 1 from 2 and 3: two linear equations in (x, y, r).
+	const Coord a11 = 2.0 * (p1[0] - p2[0]), a12 = 2.0 * (p1[1] - p2[1]), a13 = 2.0 * (r1 - r2);
+	const Coord b1 = p1[0] * p1[0] - p2[0] * p2[0] + p1[1] * p1[1] - p2[1] * p2[1] - (r1 * r1 - r2 * r2);
+	const Coord a21 = 2.0 * (p1[0] - p3[0]), a22 = 2.0 * (p1[1] - p3[1]), a23 = 2.0 * (r1 - r3);
+	const Coord b2 = p1[0] * p1[0] - p3[0] * p3[0] + p1[1] * p1[1] - p3[1] * p3[1] - (r1 * r1 - r3 * r3);
+	const Coord det = a11 * a22 - a12 * a21;
+	if (!(std::fabs(det) > 1e-15)) { return false; }
+	// x = ax + bx*r, y = ay + by*r; substitute into |c - p1|^2 = (r + r1)^2.
+	const Coord ax = (b1 * a22 - a12 * b2) / det;
+	const Coord bx = (-a13 * a22 + a12 * a23) / det;
+	const Coord ay = (a11 * b2 - b1 * a21) / det;
+	const Coord by = (-a11 * a23 + a13 * a21) / det;
+	const Coord dx0 = ax - p1[0], dy0 = ay - p1[1];
+	const Coord A = bx * bx + by * by - 1.0;
+	const Coord B = 2.0 * (dx0 * bx + dy0 * by - r1);
+	const Coord C = dx0 * dx0 + dy0 * dy0 - r1 * r1;
+	Coord rA = 0.0, rB = 0.0;
+	const int roots = quadraticRoots(A, B, C, rA, rB);
+	Coord best = common::Inf;
+	for (int k = 0; k < roots; ++k) {
+		const Coord rr = (k == 0) ? rA : rB;
+		if (!(rr > 0.0) || rr >= best) { continue; }
+		const Coord cx = ax + bx * rr, cy = ay + by * rr;
+		if (std::fabs(std::hypot(cx - p1[0], cy - p1[1]) - (rr + r1)) > ResidualTol) { continue; }
+		if (std::fabs(std::hypot(cx - p2[0], cy - p2[1]) - (rr + r2)) > ResidualTol) { continue; }
+		if (std::fabs(std::hypot(cx - p3[0], cy - p3[1]) - (rr + r3)) > ResidualTol) { continue; }
+		best = rr;
+		c = {{cx, cy}};
+	}
+	if (!(best < common::Inf)) { return false; }
+	vr = best;
+	return true;
+}
+
+// circle externally tangent to two given circles and to wall `w` (the void radius r and the
+// distance to the wall are the same unknown, which makes the system one square in the tangential
+// coordinate t = v of the wall frame).
+bool tangentTwoWall(const Coord2d& p1, Coord r1, const Coord2d& p2, Coord r2, int w,
+	Coord2d& c, Coord& vr)
+{
+	Coord u1, v1, u2, v2;
+	toWallFrame(w, p1, u1, v1);
+	toWallFrame(w, p2, u2, v2);
+	const Coord A1 = u1 + r1, A2 = u2 + r2;
+	if (!(A1 > 0.0) || !(A2 > 0.0)) { return false; }
+	// f_i(t) = [(t - v_i)^2 + u_i^2 - r_i^2] / (2 (u_i + r_i)); the void has f_1(t) = f_2(t).
+	const Coord A = A2 - A1;
+	const Coord B = -2.0 * v1 * A2 + 2.0 * v2 * A1;
+	const Coord C = A2 * (v1 * v1 + u1 * u1 - r1 * r1) - A1 * (v2 * v2 + u2 * u2 - r2 * r2);
+	Coord tA = 0.0, tB = 0.0;
+	const int roots = quadraticRoots(A, B, C, tA, tB);
+	Coord best = common::Inf;
+	for (int k = 0; k < roots; ++k) {
+		const Coord t = (k == 0) ? tA : tB;
+		if (t < 0.0 || t > 1.0) { continue; }
+		const Coord rr = ((t - v1) * (t - v1) + u1 * u1 - r1 * r1) / (2.0 * A1);
+		if (!(rr > 0.0) || rr >= best) { continue; }
+		const Coord2d q = fromWallFrame(w, rr, t);
+		if (std::fabs(std::hypot(q[0] - p1[0], q[1] - p1[1]) - (rr + r1)) > ResidualTol) { continue; }
+		if (std::fabs(std::hypot(q[0] - p2[0], q[1] - p2[1]) - (rr + r2)) > ResidualTol) { continue; }
+		if (std::fabs(wallGap(q, w) - rr) > ResidualTol) { continue; }
+		best = rr;
+		c = q;
+	}
+	if (!(best < common::Inf)) { return false; }
+	vr = best;
+	return true;
+}
+
+// circle externally tangent to one given circle and to the two walls of corner `c`.
+bool tangentCorner(const Coord2d& p, Coord r, int c, Coord2d& outC, Coord& vr)
+{
+	Coord u, v;
+	toCornerFrame(c, p, u, v);
+	// void centre (r, r) in the corner frame: (r - u)^2 + (r - v)^2 = (r + r)^2.
+	const Coord s = u + v + r;
+	const Coord disc = s * s - (u * u + v * v - r * r);
+	if (disc < 0.0) { return false; }
+	const Coord sq = std::sqrt(disc);
+	for (int k = 0; k < 2; ++k) {
+		const Coord rr = (k == 0) ? (s - sq) : (s + sq);
+		if (!(rr > 0.0)) { continue; }
+		const Coord2d q = fromCornerFrame(c, rr, rr);
+		if (std::fabs(std::hypot(q[0] - p[0], q[1] - p[1]) - (rr + r)) > ResidualTol) { continue; }
+		outC = q;
+		vr = rr;
+		return true;
+	}
+	return false;
+}
+
+// enumerate the empty circles of a layout: contacts are read at the layout's own scale (objects
+// are tangent there), while the tangent geometry is solved with radii scaled to `sGeo` (the scale
+// the moved layout has to stay feasible at).
+void findVoids(const common::Layout& lay, const std::vector<Coord>& a, Coord sGeo, Coord contactTol,
+	std::vector<Void>& voids)
+{
+	const int n = static_cast<int>(a.size());
+	std::vector<Coord> r(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) { r[i] = a[i] * sGeo; }
+	std::vector<char> pair(static_cast<size_t>(n) * n, 0);
+	std::vector<char> wall(static_cast<size_t>(n) * 4, 0);
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = lay.p[i][0] - lay.p[j][0];
+			const Coord dy = lay.p[i][1] - lay.p[j][1];
+			if (std::hypot(dx, dy) - (a[i] + a[j]) * lay.s <= contactTol) {
+				pair[static_cast<size_t>(i) * n + j] = 1;
+				pair[static_cast<size_t>(j) * n + i] = 1;
+			}
+		}
+		for (int w = 0; w < 4; ++w) {
+			if (wallGap(lay.p[i], w) - a[i] * lay.s <= contactTol) { wall[static_cast<size_t>(i) * 4 + w] = 1; }
+		}
+	}
+	auto addVoid = [&](const Coord2d& cc, Coord rr) {
+		if (!(rr > MinVoidRadius)) { return; }
+		if (cc[0] - rr < -ClearTol || 1.0 - cc[0] - rr < -ClearTol
+			|| cc[1] - rr < -ClearTol || 1.0 - cc[1] - rr < -ClearTol) { return; }
+		for (int k = 0; k < n; ++k) {
+			if (std::hypot(cc[0] - lay.p[k][0], cc[1] - lay.p[k][1]) - (rr + r[k]) < -ClearTol) { return; }
+		}
+		for (size_t k = 0; k < voids.size(); ++k) {
+			if (std::hypot(cc[0] - voids[k].c[0], cc[1] - voids[k].c[1]) < 1e-7
+				&& std::fabs(rr - voids[k].r) < 1e-7) { return; }
+		}
+		Void v; v.c = cc; v.r = rr;
+	voids.push_back(v);
+	};
+	// three mutually contacting circles -> inner Soddy circle.
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			if (!pair[static_cast<size_t>(i) * n + j]) { continue; }
+			for (int k = 0; k < j; ++k) {
+				if (!pair[static_cast<size_t>(i) * n + k] || !pair[static_cast<size_t>(j) * n + k]) { continue; }
+				Coord2d cc; Coord rr;
+				if (tangentThree(lay.p[i], r[i], lay.p[j], r[j], lay.p[k], r[k], cc, rr)) { addVoid(cc, rr); }
+			}
+		}
+	}
+	// two contacting circles and one wall.
+	for (int w = 0; w < 4; ++w) {
+		for (int i = 0; i < n; ++i) {
+			if (!wall[static_cast<size_t>(i) * 4 + w]) { continue; }
+			for (int j = 0; j < i; ++j) {
+				if (!wall[static_cast<size_t>(j) * 4 + w] || !pair[static_cast<size_t>(i) * n + j]) { continue; }
+				Coord2d cc; Coord rr;
+				if (tangentTwoWall(lay.p[i], r[i], lay.p[j], r[j], w, cc, rr)) { addVoid(cc, rr); }
+			}
+		}
+	}
+	// one circle and two walls (a corner): corner c touches walls (c & 1) and 2 + (c >> 1).
+	for (int c = 0; c < 4; ++c) {
+		for (int i = 0; i < n; ++i) {
+			if (!wall[static_cast<size_t>(i) * 4 + (c & 1)] || !wall[static_cast<size_t>(i) * 4 + 2 + (c >> 1)]) { continue; }
+			Coord2d cc; Coord rr;
+			if (tangentCorner(lay.p[i], r[i], c, cc, rr)) { addVoid(cc, rr); }
+		}
+	}
+	// largest first: the paper's lambda = 1 always picks the largest fitting void.
+	std::stable_sort(voids.begin(), voids.end(), [](const Void& x, const Void& y) { return x.r > y.r; });
+}
+
+// move one blocked circle into the largest void that can hold it; the void is not the circle's
+// own pocket.  The moved layout is feasible at `out.s` by construction (checked by capScale).
+bool jumpIntoVoid(common::Layout& out, const common::Layout& current, const std::vector<Coord>& a,
+	const common::Params& pr, common::Rng& rng, const TimeLeft& restMilliSec)
+{
+	if (restMilliSec() <= 0) { return false; }
+	const int n = static_cast<int>(a.size());
+	std::vector<int> contacts(static_cast<size_t>(n), 0);
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
+				- (a[i] + a[j]) * current.s <= pr.contactTol) { ++contacts[i]; ++contacts[j]; }
+		}
+		for (int w = 0; w < 4; ++w) {
+			if (wallGap(current.p[i], w) - a[i] * current.s <= pr.contactTol) { ++contacts[i]; }
+		}
+	}
+	std::vector<int> order(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) { order[i] = i; }
+	std::stable_sort(order.begin(), order.end(), [&](int i, int j) {
+		if (contacts[i] != contacts[j]) { return contacts[i] > contacts[j]; }
+		return a[i] < a[j];
+	});
+	const int tries = (n > 6) ? 6 : n;
+	// A dense packing leaves voids smaller than its smallest circle.  Search at the current scale
+	// first; if nothing fits, allow the packing to be loosened by `voidShrinkTol` (the moved layout
+	// then restarts from that smaller scale and the compaction has to win the room back).
+	const Coord scales[2] = { out.s, out.s * (1.0 - pr.voidShrinkTol) };
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		const Coord sVoid = scales[attempt];
+		std::vector<Void> voids;
+		findVoids(current, a, sVoid, pr.contactTol, voids);
+		if (voids.empty()) { continue; }
+		for (int id = 0; id < tries; ++id) {
+			int i = order[id];
+			if (id == tries - 1 && tries > 1) { i = rng.randomInt(n); } // one random source slot.
+			const Coord need = a[i] * sVoid;
+			for (size_t v = 0; v < voids.size(); ++v) {
+				if (voids[v].r < need) { continue; }
+				const Coord dx = voids[v].c[0] - current.p[i][0];
+				const Coord dy = voids[v].c[1] - current.p[i][1];
+				if (dx * dx + dy * dy <= need * need) { continue; } // own pocket: no structural change.
+				const Coord2d saved = out.p[i];
+				out.p[i] = voids[v].c;
+				const Coord cap = geom::capScale(out.p, a);
+				if (cap >= sVoid) {
+					out.s = common::min2(out.s, (1.0 - pr.eta) * cap);
+					return true;
+				}
+				out.p[i] = saved;
+			}
+		}
+	}
+	return false;
+}
+
+// exchange the centres of two circles with similar radii that are currently in contact: the two
+// pockets keep their geometry, only the radii sitting in them change.
+bool swapCircles(common::Layout& out, const common::Layout& current, const std::vector<Coord>& a,
+	const common::Params& pr, common::Rng& rng, const TimeLeft& restMilliSec)
+{
+	if (restMilliSec() <= 0) { return false; }
+	const int n = static_cast<int>(a.size());
+	struct Pair { int i, j; };
+	std::vector<Pair> candidates;
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			if (std::fabs(a[i] - a[j]) > pr.swapRadiusTol) { continue; }
+			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
+				- (a[i] + a[j]) * current.s > pr.contactTol) { continue; }
+			Pair q; q.i = i; q.j = j;
+			candidates.push_back(q);
+		}
+	}
+	if (candidates.empty()) { return false; }
+	const int tries = (candidates.size() > 8) ? 8 : static_cast<int>(candidates.size());
+	for (int t = 0; t < tries; ++t) {
+		const Pair& q = candidates[rng.randomInt(static_cast<int>(candidates.size()))];
+		common::Positions p = current.p;
+		p[q.i] = current.p[q.j];
+		p[q.j] = current.p[q.i];
+		const Coord cap = geom::capScale(p, a);
+		if (!(cap >= (1.0 - pr.moveLossTol) * current.s)) { continue; }
+		out.p = p;
+		out.s = common::min2(current.s, (1.0 - pr.eta) * cap);
+		return true;
+	}
+	return false;
+}
+
+// rotate the centres along a chain of contacting circles.
+bool cyclicShift(common::Layout& out, const common::Layout& current, const std::vector<Coord>& a,
+	const common::Params& pr, common::Rng& rng, const TimeLeft& restMilliSec)
+{
+	if (restMilliSec() <= 0) { return false; }
+	const int n = static_cast<int>(a.size());
+	if (n < 4) { return false; }
+	std::vector<std::vector<int>> adj(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
+				- (a[i] + a[j]) * current.s <= pr.contactTol) {
+				adj[i].push_back(j);
+				adj[j].push_back(i);
+			}
+		}
+	}
+	for (int attempt = 0; attempt < 8 && restMilliSec() > 0; ++attempt) {
+		std::vector<int> chain;
+		std::vector<char> used(static_cast<size_t>(n), 0);
+		const int start = rng.randomInt(n);
+		chain.push_back(start);
+		used[start] = 1;
+		const int span = (pr.chainLimit > 2) ? (pr.chainLimit - 2) : 1;
+		const int target = 3 + rng.randomInt(span);
+		while (static_cast<int>(chain.size()) < target) {
+			const std::vector<int>& nb = adj[chain.back()];
+			std::vector<int> free;
+			for (size_t k = 0; k < nb.size(); ++k) { if (!used[nb[k]]) { free.push_back(nb[k]); } }
+			if (free.empty()) { break; }
+			const int pick = free[rng.randomInt(static_cast<int>(free.size()))];
+			used[pick] = 1;
+			chain.push_back(pick);
+		}
+		if (chain.size() < 3) { continue; }
+		common::Positions p = current.p;
+		for (size_t k = 0; k + 1 < chain.size(); ++k) { p[chain[k]] = current.p[chain[k + 1]]; }
+		p[chain.back()] = current.p[chain[0]];
+		const Coord cap = geom::capScale(p, a);
+		if (!(cap >= (1.0 - pr.moveLossTol) * current.s)) { continue; }
+		out.p = p;
+		out.s = common::min2(current.s, (1.0 - pr.eta) * cap);
+		return true;
+	}
+	return false;
+}
+
+} // namespace moves
 
 
 // ------------------------------ fit : active contact system tightening -----------------------
@@ -1410,7 +1799,13 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		}
 
 		common::Layout start = shrinkLayout(current, failures, pr);
-		const bool jumped = useGap && geom::jumpToGap(start, current, a, rng, restMilliSec);
+		bool jumped = false;
+		if (useGap && pr.useVoidMoves) {
+			jumped = moves::jumpIntoVoid(start, current, a, pr, rng, restMilliSec);
+			if (!jumped) { jumped = moves::swapCircles(start, current, a, pr, rng, restMilliSec); }
+			if (!jumped) { jumped = moves::cyclicShift(start, current, a, pr, rng, restMilliSec); }
+		}
+		if (!jumped && useGap) { jumped = geom::jumpToGap(start, current, a, rng, restMilliSec); }
 		if (!jumped) { start = randomPerturb(current, start, a, rng, failures, pr, restMilliSec); }
 		common::Layout candidate = compact(start, a, rng, pr, sMax, restMilliSec, !jumped);
 		polish(candidate, false);
