@@ -1,12 +1,18 @@
 # 精度方案 A：SUMT + 接触方程精修（已实现）
 
 本文件说明 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp` 中 `namespace fit`
-的**精确精修**实现：它替换了原来只做残差最小化的 `fit::refine`，目的是把报告边长压到官方
-`ErrorTolerance = 1e-10`（绝对）之下，从而跨过难度等级 0 / 1 的"与最优持平"门限。
+的精修流程。默认路径保留 `fit::refine` 做小规模残差精修，并在收尾加入 SUMT 和定尺度接触求解。
+精修旨在缩小已找到布局的边长差，使可行解达到官方 `L <= L_ref + 1e-10` 的判定。
 
-相关文档：门限与测试口径见 [TestInfo.md](TestInfo.md) 与 `Data/0.Baseline.txt`；被本方案取代的
+测试基准见 [0.Baseline.txt](../PackUnequalCircleInSquare/Data/0.Baseline.txt)，判定见本文 §8。被本方案取代的
 旧精修思路见 [alg1-acc-polish.md](alg1-acc-polish.md)；搜索主体见 [alg1.md](alg1.md) 与
 [alg1-opt.md](alg1-opt.md)。
+
+> **当前实现（以代码为准，机制 A 收敛改造之后）**：`reportSink = 1e-13`、`sumtInnerIter = 60`、
+> `sumtGradTol = 1e-13`；SUMT 子问题用 Householder QR 解堆叠最小二乘 `[J; sqrt(mu) I] d = [-r; 0]`，
+> 以梯度容差停止；5% 信赖域只在重叠能量 `> 1e-10` 时生效，后期放宽到 50%。第 2.0 段的 `refine`
+> 在默认精修路径中只对 `n <= 32` 执行；`n > exactMaxCircles (=40)` 时该路径只做 `capScale`。本文的历史实测数据与旧参数
+> 属于 2026-12-07 版本的历史记录（现行实现以本说明与 §4 参数表为准）。
 
 ## 1. 为什么必须新增这一步
 
@@ -48,18 +54,18 @@ $$
 
 ## 2. 四段式流程
 
-入口：`fit::exactPolish(layout, a, pr, restMilliSec, deep)`，返回收紧后的公共尺度 `s`。
+`fit::exactPolish(layout, a, pr, restMilliSec, deep)` 返回选中圆心的 `capScale`。默认路径另将计入报告余量的尺度写入 `layout.s`。
 
-### 2.0 第零段：残差接触解（每候选执行，2026-12-07 实测后补回）
+### 2.0 第零段：残差接触解（`n <= 32` 时每候选执行，2026-12-07 实测后补回）
 
-这是被本方案"取代"的旧 `fit::refine`：以 $s$ 为自由变量最小化切向残差 $\sum[(a_i+a_j)s-d_{ij}]^2$，
-迭代 4 次（n≤16）/ 2 次，深精修时 16 次。它**不是**纯精度工具——它会沿"让所有近约束同时相切"的
+本段复用旧版 `fit::refine`。以 $s$ 为自由变量最小化切向残差 $\sum[(a_i+a_j)s-d_{ij}]^2$，
+迭代 4 次（n≤16）/ 2 次，深精修时 16 次；当前代码只在 `n <= 32` 时执行这一段，`n > 32` 跳过。它**不是**纯精度工具——它会沿"让所有近约束同时相切"的
 方向同时抬高 $s$，是真正在搜索过程中把 `cap` 往上爬的一步。
 
 补回它的原因是实测：只保留 SUMT 时，n5i、n6s 的深精修未能产出更优解（详见 §8.1），
 而这两例恰好是旧 `refine` 原本能到 $2.6\times10^{-11}$ 的。**两种爬升机制互补，必须都保留、取最优。**
 
-### 2.1 第一段：SUMT（唯一能"推大 $s$"的阶段）
+### 2.1 第一段：SUMT（显式压缩容器）
 
 未知量 $u = (p_1,\dots,p_n,s)$，$a_i = r_i/r_{\max}$，容器固定为单位正方形。
 定义重叠罚项（对所有圆对、以及每个圆的**四条墙**分别取 $\max(0,\cdot)$）：
@@ -69,14 +75,17 @@ E(u) = \sum_{i<j}\big[\max\{0,(a_i+a_j)s-\lVert p_i-p_j\rVert\}\big]^2
      + \sum_{i}\sum_{w=0}^{3}\big[\max\{0,a_i s - h_{iw}(p_i)\}\big]^2,
 $$
 
-其中 $h_{iw}$ 是圆心到第 $w$ 面墙的距离。SUMT 目标（论文 1 的 $L^2/\lambda + E$，因
-$L = r_{\max}/s$ 故写作 $1/(\lambda s^2)$）：
+其中 $h_{iw}$ 是单位正方形内圆心到墙 $w$ 的距离。代码用单位正方形的重叠能量 $E(u)$，
+并用 $1/(\lambda s^2)$ 作为容器压缩项：
 
 $$
 \boxed{\ \varphi_\lambda(u) = \frac{1}{\lambda s^2} + E(u)\ }
 $$
 
-第一项持续压缩容器，罚项只在出现重叠时反抗；$\lambda$ 逐轮增大后，驻点条件
+物理单位下的重叠平方和为 $E_{\mathrm{phys}}=L^2E(u)$，论文 1 整体目标换算后为
+$L^2(1/\lambda+E(u))$。代码的目标对单位正方形内的重叠能量使用固定权重，具体对应关系见 §6。
+
+容器压缩项鼓励增大 $s$，重叠罚项随违反约束的程度上升。固定 $\lambda$ 子问题在可微驻点满足
 
 $$
 \sum_k e_k T_k = \frac{1}{\lambda s^3}
@@ -86,15 +95,17 @@ $$
 $\sum T \approx 2n\cdot 0.5$ 时 $e \approx 10^{-14}$。这正是"$s$ 到达当前盆地的刚性尺度"。
 
 **实现方式**：把 $\varphi_\lambda$ 也写成最小二乘（最后一行残差取 $1/(\sqrt{\lambda}\,s)$，其平方即
-$1/(\lambda s^2)$），用稠密 LM（Gauss-Newton + 阻尼）求解：
+$1/(\lambda s^2)$），用稠密 LM（Gauss-Newton + 阻尼）求解；线性步用 Householder QR 解堆叠最小二乘
+`[J; sqrt(mu) I] d = [-r; 0]`（`fit::solveLeastSquares`），避免正规方程条件数平方：
 
 - 残差与雅可比：圆对 $r = (a_i+a_j)s - d$，导数为 $\mp (p_i-p_j)/d$ 与 $+(a_i+a_j)$；
   墙 $r = a_i s - h_{iw}$，导数为 $-\partial h_{iw}/\partial p_i$ 与 $+a_i$；
 - 每轮把 $\lambda$ 乘 `sumtLambdaFactor`，共 `sumtRounds` 轮；
-- 每轮最多 `sumtInnerIter` 次 LM 迭代，阻尼 $\mu$ **跨轮保留**（否则每轮都要重新试步长，白烧预算）；
-- **单步对 $s$ 的相对变化限制在 5%（信赖域）**：$\partial r_\lambda/\partial s$ 的非线性会让无约束
-  Gauss-Newton 步试图把 $s$ 直接翻倍，从而造出巨大重叠、每次都被拒绝——这正是首轮实测中
-  n5i / n6s 的深精修"没有上报"的机制之一；
+- 每轮以梯度容差 `‖J^T r‖∞ <= sumtGradTol (=1e-13)` 停止，残差平方 `<= 1e-32` 也提前停止；
+  `sumtInnerIter (=60)` 仅作保险丝，阻尼 $\mu$ **跨轮保留**（否则每轮都要重新试步长，白烧预算）；
+- **信赖域**：仅当重叠能量 `> 1e-10` 时按比例缩放整步，使 $s$ 的单步变化不超过 5%，收敛后期放宽到 50% 上限；
+  $\partial r_\lambda/\partial s$ 的非线性会让无约束 Gauss-Newton 步试图把 $s$ 直接翻倍，从而造出
+  巨大重叠、每次都被拒绝——这正是首轮实测中 n5i / n6s 的深精修"没有上报"的机制之一；
 - 只接受使残差平方和下降的试探步，$\mu$ 下降 ×0.3 / 上升 ×10，上限 $10^8$ 时退出。
 
 ### 2.2 第二段：定尺度解接触方程
@@ -128,37 +139,38 @@ $$
 因此最后统一取
 
 $$
-s \leftarrow (1 - \texttt{reportSink})\cdot \mathrm{cap}(p),\qquad \texttt{reportSink} = 10^{-12},
+s \leftarrow (1 - \texttt{reportSink})\cdot \mathrm{cap}(p),\qquad \texttt{reportSink} = 10^{-13},
 $$
 
 它同时起到两个作用：把前两段残留的、量级 $10^{-15}$ 的重叠彻底变成"可行"，并给出该圆心布局的
-精确紧致边长。**这一步是 O(n²)，对所有规模都执行**，是"报告值一定可行且一定紧"的兜底。
+精确紧致边长。这一步在默认路径适用于所有规模，开销为 $O(n^2)$。多圆布局上报前仍经过 `verify` 的严格几何复核。
 
 ## 3. 两种调用模式
 
 | 模式 | 调用点 | 内容 | 用途 |
 | --- | --- | --- | --- |
-| 浅精修 `deep = false` | 初始行布局 `base`、初始压密结果 `initial`、以及 `hop` 主循环里每个候选 `candidate` | 2.0（4/2 次）+ 2.3 | 每个候选都获得一次残差接触爬升，并以精确可行边长计价 |
-| 深精修 `deep = true` | `basin::hop` 循环结束后对 `best` 调用一次 | 2.0（16 次）→ 2.1 → 2.2 → 2.3，若 SUMT 胜出再追加一次 2.0（8 次） | 把最好布局推到刚体解并压到门限以下 |
+| 浅精修 `deep = false` | 初始行布局、台球压密候选、完整版 C 中 `capScale` 超过历史最好尺度的候选 | `n <= 32`：2.0（4/2 次）+ 2.3；`n > 32`：仅 2.3 | `n <= 32` 的候选获得一次残差接触爬升，所有候选以精确可行边长计价 |
+| 深精修 `deep = true` | 主循环与完整版 C 尾段结束后，有剩余时间时对 `best` 调用一次 | `n <= 32`：2.0（16 次）→ 2.1 → 2.2 → 2.3，若 SUMT 胜出再追加一次 2.0（8 次）；`33 <= n <= 40`：2.1 → 2.2 → 2.3（跳过 2.0）；`n > 40`：仅 2.3 | 在已有最好布局附近继续尝试缩小边长 |
 
 浅精修不含 SUMT 的原因：台球压密返回的快照已经接近刚性，SUMT 对它是近似恒等变换，而代价是
-每候选 $O(m\cdot(2n)^2)\times10$ 轮；把它留给收尾一次，既不影响搜索轨迹，也不吃压密预算。
+每候选 $O(m\cdot(2n)^2)\times10$ 轮；深精修使用收尾预算。浅精修参与候选比较，因此会影响搜索轨迹。
 
 ## 4. 参数（`common::Params`）
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `useSumtPolish` | `true` | 关闭时回落到旧的 `fit::refine`，用于 A/B 对照 |
-| `reportSink` | `1e-12` | 报告尺度的相对安全余量；$L \approx 8$ 时对应 $8\times10^{-12}$ 绝对误差，比门限小 12 倍 |
+| `reportSink` | `1e-13` | 报告尺度的相对安全余量；$L \approx 8$ 时对应 $8\times10^{-13}$ 绝对误差 |
 | `sumtLambdaInit` | `1e6` | SUMT 首个罚因子（论文 1 / 2 的起点） |
 | `sumtLambdaFactor` | `10.0` | 罚因子倍率（论文 2 用 10、论文 1 用 5） |
 | `sumtRounds` | `10` | 罚因子轮数，$10^6 \to 10^{15}$ |
-| `sumtInnerIter` | `12` | 每轮 LM 迭代上限 |
-| `exactMaxCircles` | `40` | 超过该规模只做 2.3；深精修的稠密求解在 n=40 时约 50–100 ms |
+| `sumtInnerIter` | `60` | 每轮 LM 迭代上限（保险丝）；通常由 `sumtGradTol` 提前停止 |
+| `sumtGradTol` | `1e-13` | 每轮 LM 的梯度停止容差 |
+| `exactMaxCircles` | `40` | 超过该规模只做 2.3；第 2.0 段另有 `n <= 32` 的代码硬编码门限；深精修的稠密求解在 n=40 时约 50–100 ms |
 | `contactTol` | `1e-6` | 判定接触的绝对间隙（单位正方形坐标） |
 | `contactIter` | `6` | 接触方程 Newton 迭代上限 |
 | `eta` | `1e-9` | **搜索阶段**快照的安全余量，与报告口径解耦，不再用于对外报告 |
-| `timeMarginMs` | `100` | 主循环结束时保留的尾部预算，供收尾深精修使用（原为 30 ms，n≥20 的稠密求解用不完） |
+| `timeMarginMs` | `100` | 在初始化和搜索阶段预扣的深精修余量，收尾使用全局剩余时间 |
 
 ## 5. 复杂度与开销
 
@@ -168,7 +180,7 @@ $$
 | --- | --- | --- | --- | --- |
 | 2.3 `capScale` | $O(n^2)$ | ~64 | ~225 | ~1600 |
 | 2.1 一轮 LM | $O(m\cdot\dim^2)$ | ~5e3 | ~3e4 | ~5e5 |
-| 2.1 全部（10 轮 × 12 迭代） | — | ~6e5 | ~4e6 | ~6e7 |
+| 2.1 全部（10 轮 × 最多 60 次迭代，通常由梯度容差提前停止） | — | ~3e6 | ~2e7 | ~3e8 |
 | 2.2 接触 Newton（6 步） | $O(m\cdot(2n)^2)$ | ~2e4 | ~1e5 | ~2e6 |
 
 即 n≤15 的深精修是毫秒级、n=40 约 0.05–0.1 s，相对 10–300 s 的时限可以忽略；这也解释了为什么
@@ -178,54 +190,30 @@ $$
 
 | 本实现 | 来源 | 说明 |
 | --- | --- | --- |
-| $\varphi_\lambda = 1/(\lambda s^2) + E$ 的罚函数序列 | 论文 1 §4.5 Algorithm 5（$L^2/\lambda + E$）、论文 2 §3.5 Algorithm 4（$R^2+\rho E$） | 原文用 L-BFGS 优化 $dN+1$ 个变量；这里因为 $n$ 小，改用稠密 LM + 解析雅可比 |
-| 重叠取平方、靠 $\max(0,\cdot)$ 单边惩罚 | 论文 1 式 (10)–(14)、论文 2 式 (4)–(6) | 一致；原文以 $E < 10^{-25}$ 作为近似可行判据，这里等价地看残余重叠量级 |
+| $\varphi_\lambda = 1/(\lambda s^2) + E$ 的罚函数序列 | 论文 1 §4.5 Algorithm 5（$L^2/\lambda + E$）、论文 2 §3.5 Algorithm 4（$R^2+\rho E$） | 代码使用单位正方形重叠能量和独立的容器压缩权重，以稠密 LM、解析雅可比和 QR 求解 |
+| 重叠取平方、靠 $\max(0,\cdot)$ 单边惩罚 | 论文 1 式 (10)–(14)、论文 2 式 (4)–(6) | 两者均对重叠取平方。最终上报由 `capScale` 收紧与物理尺寸下的 `verify` 决定 |
 | 定尺度解接触方程 | 论文 2 相关工作（Newton–Raphson 接触方程）、论文 2 §3.2 两阶段高精度局部优化 | 原文的第二阶段是"邻接表 + $\lVert g\rVert_\infty<10^{-13}$"；这里是"活跃集 + 带符号间隙 + 回溯 Newton" |
 | $\lambda$ 依次乘 10、共 10 轮 | 论文 2 §3.5 | 原文 $\rho: 10^6 \to 10^{15}$、$Q=10$；这里一致 |
 | 四墙活跃集 | **本文推导** | 论文是圆形容器（一个内切条件），方形容器需要处理角点处两墙同时接触 |
 
-**必须标注为"推导/实现选择"的部分**（原文没有）：把 $L^2/\lambda$ 写成 $1/(\lambda s^2)$ 后的
-驻点量级估计、用稠密 LM 代替 L-BFGS、四墙同时入罚项、用 `capScale` 作为最终兜底、把精修拆成
-浅/深两档。
+归一化目标的权重选择、稠密 LM 求解、四墙罚项、`capScale` 收紧和浅深两档预算都是本实现的设计。
 
 ## 7. A/B 对照开关
 
-`Params::useSumtPolish = false` 时 `exactPolish` 走旧路径（残差 LM，深/浅分别 8/4 与 4/2 次迭代，
-收尾余量 $1-10^{-15}$），因此**同一份代码可以复现改造前后两种行为**，便于：
-
-1. 用同一 seed 确认精度变化来自精修而不是搜索轨迹；
-2. 若新精修在某类算例上反而更差，可逐档回退。
-
-注意一个必须交代的副作用：改造后每个候选与初始布局都以 $10^{-12}$ 余量的精确 `capScale` 计价，
-而旧实现是 $10^{-15}$，且初始行布局从 $10^{-9}$ 提到 $10^{-12}$，因此**搜索轨迹与旧版不完全相同**。
-A/B 对比时不能只看最好边长，必须同时报告装填质量（n8i、n9i、n50、n100 的相对差距），
-否则"精度变好、质量变差"会被误判为纯收益。
+`Params::useSumtPolish = false` 时，`exactPolish` 使用残差 LM 回退路径。深精修做 8/4 次迭代（以 $N=32$ 为分界），浅精修做 4/2 次迭代（以 $N=16$ 为分界）。只有 `capScale` 提高时才用 $1-10^{-15}$ 的余量更新布局尺度。这个开关用于在同一搜索版本中比较精修策略；精修结果参与候选接受，因此两组搜索轨迹可能不同。
 
 ## 8. 验证方法、判据与实测
 
-先编译（工程里 `pucs.exe` 由 g++ 构建，注意源码时间戳要早于可执行文件）：
+先重新构建并固定基准种子。以下命令在同一版本中分别跑完等级 0 和等级 1，默认从基准文件读取各算例时限。
 
-```powershell
-python tools/npbench.py build PackUnequalCircleInSquare --force
-```
+~~~powershell
+python tools/npbench.py bench PackUnequalCircleInSquare --force --levels 0 --repeat 5 --seed 777 --no-gate
+python tools/npbench.py run PackUnequalCircleInSquare --levels 1 --repeat 5 --seed 777 --no-gate
+~~~
 
-再看精度（单算例、多 seed，`run.log` 第 3 列是判题程序按坐标复算的边长）：
+官方 `testAll` 逐次判断布局可行且 $L\le L_{\mathrm{ref}}+10^{-10}$，然后按等级累计命中次数。等级 0 要求 **20/20**，等级 1 要求 **合计至少 36/90**。等级 1 的命中次数可以在同等级的算例之间累计。
 
-```powershell
-python tools/npbench.py bench PackUnequalCircleInSquare --filter "n5s|n5i|n6s|n6i" --repeat 5 --timeout 10 --no-gate
-python tools/npbench.py bench PackUnequalCircleInSquare --filter "n7|n8|n9" --repeat 5 --timeout 20 --no-gate
-```
-
-判据（按强度递增）：
-
-| 判据 | 通过线 |
-| --- | --- |
-| 等级 0 的 4 个算例，5 个 seed 的**每一个** | $\lvert L - L_{\rm baseline}\rvert \le 10^{-11}$ |
-| n=7..15 | 每个算例至少 2/5 次 $\le 10^{-10}$（等级 1 门限要求合计 36/90） |
-| 装填质量不退化 | n8i、n9i、n50/n100 的相对差距不劣于改造前（`useSumtPolish=false` 对照） |
-
-同时建议：把 `tools/npbench.py` 的 `VIOLATION_EPS`（当前 `1e-6`）改为 `1e-10` 后再用 `--gate`
-复现官方"某等级未达标即提前终止"的行为，否则本地门限比官方宽 $10^4$ 倍，看不出真实风险。
+`run.log` 第 3 列是判题程序按圆心复算的边长。`npbench.py` 默认启用等级跳过逻辑，`--no-gate` 允许跑完指定样本；其本地达标口径使用 `VIOLATION_EPS = 1e-6`。单例日志只记录复算边长和圆数差。用日志可以重算官方边长门限；需要官方的完整可行性判定时，以 `testAll` 为准。另记录 $|L-L_{\mathrm{ref}}|$ 作为精度诊断，基准文件保留 10 位小数；比较搜索质量时记录相对差距 $(L-L_{\mathrm{ref}})/L_{\mathrm{ref}}$。同种子精修 A/B 同时比较逐次命中数与相对差距。
 
 ### 8.1 实测：两轮对比（2026-12-07）
 
@@ -234,7 +222,7 @@ python tools/npbench.py bench PackUnequalCircleInSquare --filter "n7|n8|n9" --re
 - 第一轮 = 16:39 / 17:04（`pucs-20261207-163927`、`-170445`，seeds 302123444–448），只有 SUMT 深精修；
 - 第二轮 = 17:31（`pucs-20261207-173115`，seeds 840583642–646），补回第 2.0 段并加入 5% 信赖域。
 
-下表是每个算例 5 个 seed 中**最差**的一次相对 baseline 的偏差，括号内是通过 $10^{-10}$ 门限的次数。
+下表是每个算例 5 个种子中最差一次的有符号边长差 $L-L_{\mathrm{ref}}$，括号内是达到官方边长门限的次数。
 
 | 算例 | 第一轮（仅 SUMT） | 第二轮（第 2.0 段 + 信赖域） |
 | --- | --- | --- |
@@ -266,9 +254,9 @@ $6.3\times10^{-6}$（改造前该算例长期停在 10.09，差 1.15%），说�
 3. 剩下的 1/20 说明当前精度地板是 **$1.0\sim1.2\times10^{-11}$ 相对**，即"第 2.0 段迭代上限 +
    `reportSink`"之和，还不是机器精度；n6s 的 $1.08\times10^{-10}$ 只超门限 8%，属于同一条地板。
 
-**下一步**（按性价比排序）：① 第 2.0 段 16 → 32 次、SUMT 后的交替 8 → 16 次；② 收尾改成对活跃集
+**下一步**（按性价比排序）：①（未实现）第 2.0 段 16 → 32 次、SUMT 后的交替 8 → 16 次；②（未实现）收尾改成对活跃集
 解**方阵接触系统**（朴素 Newton，二次收敛，可直接落到 $10^{-15}$），这是把地板从 $10^{-11}$ 拉到
-$10^{-15}$ 的正解；③ `reportSink` 降到 $10^{-13}$（只赚约 $8\times10^{-12}$，单独用不够，但可与 ① 叠加）。
+$10^{-15}$ 的正解；③（已完成）`reportSink` 已降到 $10^{-13}$（见 §4 与 alg1-paper-mechanisms.md §1.5）。
 
 ## 9. 已知限制与下一步
 
@@ -277,10 +265,9 @@ $10^{-15}$ 的正解；③ `reportSink` 降到 $10^{-13}$（只赚约 $8\times10
    （论文 3 §3(g)、§3(c)），属于方案 B。
 2. **深精修只在收尾执行一次**。若 `best` 的拓扑正确但布局偏差较大，一次 SUMT + Newton 仍可能停在
    该盆地的局部刚性解；这与"跨盆地"是两件事，不应混为一谈。
-3. **n > `exactMaxCircles` 只做 `capScale`**。大实例（n≥50）的质量由台球压密决定，精修只保证报告值
-   是可行且紧的。
-4. **误差地板 = 第 2.0 段的收敛深度 + `reportSink`**。实测最好的一批到 $3\times10^{-12}$ 相对
-   （n5s / n5i），最差 $1.2\times10^{-11}$（n6s），因此 `reportSink`（$10^{-12}$）只占其中的
+3. 默认精修在 `n > exactMaxCircles` 时只做 `capScale`，`n > 32` 时也跳过第 2.0 段。大实例仍可用台球压密和完整版 C 改善布局，机制 B 的邻接表 L-BFGS 作用于完整版 C。
+4. **2026-12-07 的历史误差估计**。当时受第 2.0 段收敛深度和 `reportSink` 影响，实测最好的一批到 $3\times10^{-12}$ 相对
+   （n5s / n5i），最差 $1.2\times10^{-11}$（n6s），因此 `reportSink`（旧版测量为 $10^{-12}$；现行值为 $10^{-13}$，见 §4）只占其中的
    1/3~1/10，单纯降低它收益有限；`verify()` 的舍入量级约 $10^{-15}$ 相对，仍留两个数量级余量。
    要再压一个数量级，应当改解方阵接触系统（§8.1 下一步 ②），而不是继续调小余量。
 5. **SUMT 的 $\lambda$ 上限受浮点限制**。$10^{15}$ 之后 $1/(\lambda s^2)$ 的梯度进入舍入噪声，继续放大
@@ -291,6 +278,6 @@ $10^{-15}$ 的正解；③ `reportSink` 降到 $10^{-13}$（只赚约 $8\times10
 | 位置 | 变更 |
 | --- | --- |
 | `common::Params` | 新增 `useSumtPolish`、`reportSink`、`sumtLambdaInit`、`sumtLambdaFactor`、`sumtRounds`、`sumtInnerIter`、`exactMaxCircles`、`contactTol`、`contactIter`；`timeMarginMs` 由 30 ms 提高到 100 ms（收尾深精修的预算） |
-| `namespace fit` | 新增 `Penalty` / `buildPenalty` / `penaltyNorm2` / `minimizeAugmented` / `Contact` / `contactGap` / `collectContacts` / `solveContacts` / `exactPolish`；`solveLinear` 两处复用；旧 `refine` 保留并升格为第 2.0 段（每候选 + 收尾交替），同时仍是 `useSumtPolish = false` 时的回退路径 |
+| `namespace fit` | 新增 `Penalty` / `buildPenalty` / `penaltyNorm2` / `minimizeAugmented` / `Contact` / `contactGap` / `collectContacts` / `solveContacts` / `exactPolish`；`solveLinear` 两处复用；旧 `refine` 保留并升格为第 2.0 段（`n <= 32` 时每候选 + 收尾交替），同时仍是 `useSumtPolish = false` 时的回退路径 |
 | `basin::hop` | 原 `tighten` lambda 改为 `polish(layout, deep)`；初始行布局 `base`、初始压密结果与每个候选调用浅精修，循环结束后对 `best` 调用一次深精修并复核后上报 |
 | `docs/alg1-acc-polish.md` | 顶部标注已被本方案取代 |

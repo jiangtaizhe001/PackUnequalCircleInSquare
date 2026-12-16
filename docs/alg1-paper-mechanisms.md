@@ -15,8 +15,7 @@
 | 等级 0 | **14/20** | n5s 5/5、n5i 4/5、n6i 5/5、**n6s 0/5**（2.87e-10 ~ 8.03e-10） |
 | 等级 1 | 0/30 | 相对差距 0.065%（n8s）~ 2.7%（n9i / n15i） |
 
-结论先行：**等级 0 的瓶颈是精修精度（本文机制 A），等级 1 的瓶颈是接触拓扑（机制 C/D/E）**。
-三篇论文都不用"解接触方程"拿精度，它们**把重叠能量最小化到机器精度**，这是本文 A 的依据，也是我们 1e-10 地板的来源。
+该基线的等级 0 存在精修误差，等级 1 的差距主要体现为接触拓扑采样不足。论文 1 和 2 用重叠罚函数做容器调整，为机制 A 提供了参考。论文 3 的解析空隙和离散重排用于机制 E。
 
 ---
 
@@ -24,11 +23,11 @@
 
 | 编号 | 机制 | 论文出处 | 解决的问题 | 现状 | 预期收益 | 成本 | 依赖 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A** | 罚函数子问题解到收敛（`‖g‖∞ ≤ 1e-13`） | 论文1 §4.2、§4.5 算法5；论文2 §3.5 | 等级 0 精度地板 | **已实现（2026-12-14）** | **等级 0 20/20**（实测） | 1 天 | 无 |
+| **A** | 罚函数子问题解到收敛（`‖g‖∞ ≤ 1e-13`） | 论文1 §4.2、§4.5 算法5；论文2 §3.5 | 等级 0 精度地板 | **已实现（2026-12-14）** | **等级 0 精度达标**（特定种子 20/20；10 s 下 n6s 受盆地采样影响，见 §1.6） | 1 天 | 无 |
 | **B** | 两阶段局部优化（粗 1e-2 全对 → 细 1e-13 邻接表） | 论文2 §3.2 | 大 n 的精修成本 | **已实现（2026-12-15，固定尺度能量 L-BFGS）** | 大 n 的局部优化从全圆对降为邻接表 | 0.5 天 | 独立能量梯度 |
 | **C** | 能量口径阈值接受（`ΔE < ThE`，自适应） | 论文1 §4.4 算法4；论文2 §3.4 | 等级 1 跨盆地 | **已实现（2026-12-14/15，探针版 + 完整版 + 主循环时间片）** | 主循环接受 + 时间片/尾段固定尺度能量搜索 | 1 天 | 独立能量函数/梯度 |
 | **D** | SRP 序贯随机扰动（小扰动 + 短程梯度） | 论文1 §4.3.2 算法3 | 等级 1 跳出浅盆地 | **已实现（2026-12-15）** | 在完整 C 阈值搜索中与 URP 自适应切换 | 1 天 | 独立能量梯度 |
-| **E** | 接触图/空隙 + 跳移/交换/循环移位 | 论文3 §c、§e、§g | 等级 1 拓扑 | **已实现（2026-12-14）** | 等级 1 命中 1/30 → 2/30（同种子） | 3–5 天 | 无 |
+| **E** | 接触图/空隙 + 跳移/交换/循环移位 | 论文3 §c、§e、§g | 等级 1 拓扑 | **已实现（2026-12-14；V2 筛选未实现）** | 等级 1 命中 1/30 → 2/30（同种子） | 3–5 天 | 无 |
 
 依赖一栏很重要：C 现在有两部分。主循环使用"可行解 + 探针尺度"的探针版；主循环结束后预留一小段时间运行
 完整版（固定容器尺度、允许 $E>0$ 中间解、独立 L-BFGS 局部优化）；主循环出现停滞时还会以时间片方式运行完整版。
@@ -51,16 +50,20 @@ $$
 
 其中 $l$ 是重叠深度（圆-圆、圆-容器边），$L$ 是容器尺寸，$\lambda$ 是罚因子。
 
+下表“我们的实现”列记录改造前基线（commit `217d5b2`）；改造后的实际实现见 §1.5。
+
 | 论文明细 | 论文1（PBTS） | 论文2（IDTS） | 我们的实现 |
 | --- | --- | --- | --- |
-| 目标 | $L^2/\lambda+E$ | $R^2+\rho E$ | $1/(\lambda s^2)+E$（等价，差常数 $r_{\max}^2$） |
+| 目标 | $L^2/\lambda+E$ | $R^2+\rho E$ | $1/(\lambda s^2)+E_{\mathrm{unit}}$，其中 $E_{\mathrm{unit}}$ 是单位正方形上的能量 |
 | 罚因子起点 | $10^6$ | $10^6$ | `sumtLambdaInit = 1e6` |
 | 每轮倍率 | ×5 | ×10 | `sumtLambdaFactor = 10` |
 | 轮数 | $K=15$ | $Q=10$ | `sumtRounds = 10` |
-| **每轮内层求解** | **L-BFGS（Hager–Zhang 线搜索），`‖g‖∞ → 1e-13`** | 同左 | **固定 12 次 LM 迭代** |
-| 判可行 | $E<10^{-25}$ | $E_R<10^{-25}$ | `norm2 <= 1e-28`（相当于 $E<10^{-28}$） |
+| **每轮内层求解** | **L-BFGS（Hager–Zhang 线搜索），`‖g‖∞ → 1e-13`** | 同左 | LM 迭代上限 12 次 |
+| 近可行与复核 | $E<10^{-25}$ | $E_R<10^{-25}$ | `norm2 <= 1e-28` 是历史 LM 内层停机条件；上报用 `capScale` 和 `verify` |
 
-**关键差异只有一行**：论文每轮把子问题**解到梯度容差**，我们每轮只跑**固定次数**迭代就换 $\lambda$。
+物理重叠能量满足 $E_{\mathrm{phys}}=L^2E_{\mathrm{unit}}$。因此论文 1 的目标直接换算后为
+$L^2(1/\lambda+E_{\mathrm{unit}})$；代码对单位正方形能量采用固定权重，见 [精修目标](alg1-exact-polish.md#21-第一段sumt显式压缩容器)。
+基线以残差和迭代上限控制 LM 停机，当前版本另使用梯度容差，见 §1.5。
 论文1 §4.2 原文："本文采用的 L-BFGS 使用 Hager 和 Zhang（2005）提出的线搜索方法，多数情况下能使目标函数梯度 $g$ 的最大范数 $\|g\|_\infty$ 达到 $10^{-13}$ 的高精度。"
 
 ### 1.2 精度上限的估算
@@ -78,20 +81,19 @@ $$
 e_k \approx \frac{8\times10^{-15}}{6}\approx 1.3\times10^{-15}
 $$
 
-即**只要子问题真被解到收敛，$L$ 的误差就是 1e-15 量级，比 1e-10 门限低 5 个数量级**——
-这正是论文"容器调整能获得高精度结果"（论文1 §4.5）的来源，不需要任何接触方程求解器。
+这是示例参数下的局部重叠量级估算。最终边长误差还取决于实际收敛程度、局部接触结构、报告余量和基准精度。
 
-### 1.3 我们的现状
+### 1.3 改造前的现状（基线 commit `217d5b2`）
 
-`fit::minimizeAugmented`（[cpp:590](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L590)）：
+`fit::minimizeAugmented`：
 
 1. 每轮最多 `sumtInnerIter`（默认 **12**）次迭代，达到次数即返回；
-2. 用**正规方程** $H=J^\mathsf{T}J+\mu I$（[cpp:603-620](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L603-L620)）再高斯消元求解，
+2. 用**正规方程** $H=J^\mathsf{T}J+\mu I$，再用高斯消元求解，
    条件数被平方，病态接触结构下有效位数损失一半；
-3. 对 $s$ 的单步变化加了 **5% 信赖域**（[cpp:626-630](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L626-L630)）；
+3. 对 $s$ 的单步变化加了 **5% 信赖域**；
 4. $\mu$ 跨轮继承，初值 $10^{-4}$，下限 $10^{-14}$。
 
-`fit::exactPolish`（[cpp:784](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L784)）最终的 $s$ 取各阶段 `capScale` 的最大值，
+`fit::exactPolish` 最终的 $s$ 取各阶段 `capScale` 的最大值，
 再乘 $(1-\texttt{reportSink})$（`1e-12`）。
 
 ### 1.4 证据：结果对"迭代次数"敏感 = 没收敛
@@ -125,31 +127,36 @@ $$
 4. 5% 的 $s$ 信赖域只在**重叠能量 > 1e-10**（即可行性还差得远）时生效，收敛后期放开为 50% 上限；
 5. `reportSink` 由 `1e-12` 降到 `1e-13`。
 
-下表是设计时的备选方案，与最终实现一致：
+当前 LM 子问题的步骤如下。`mu` 由外层初始化为 $10^{-4}$，在相邻罚因子轮之间保留。
 
-```text
-minimizeAugmented(x, a, lambda, ...):
-    mu = 1e-4
-    for iter in 0 .. maxIter(=60):
-        buildPenalty(x, a, lambda, sys)        // 复用现有解析雅可比
-        g = J^T r                               // 解析梯度，无需 H
-        if norm_inf(g) <= gradTol(=1e-13): break
-        step = -(J^T J + mu*I)^{-1} g           // 或 L-BFGS two-loop
-        // 只在大步长时限制 s，收敛后期放开
-        if abs(step.s) > 0.05*s and norm2(r) > 1e-8: clip(step)
-        alpha = backtracking_line_search(x, step)   // Armijo
-        if accepted: x += alpha*step; mu = max(mu*0.3, 1e-14)
-        else:        mu *= 10; if mu > 1e8 break
-```
+~~~text
+minimizeAugmented(x, a, lambda, mu, deadline):
+    for 至多 sumtInnerIter 轮，且还有时间:
+        计算残差 r、雅可比 J、‖Jᵀr‖∞
+        if ‖r‖² <= 1e-32 或 ‖Jᵀr‖∞ <= sumtGradTol:
+            break
+        d ← 用 Householder QR 求堆叠最小二乘 [J; sqrt(mu) I] d = [-r; 0]
+        if QR 求解失败:
+            mu ← 10 * mu
+            若 mu > 1e8 则退出，否则继续
+        由 ‖r‖² 减去容器项残差平方得到重叠能量
+        按比例缩放整步：重叠能量 > 1e-10 时 |d.s| 上限为 0.05*s，否则为 0.5*s
+        从完整步开始回溯，最多检查 12 个步长，要求 s > 1e-8 且残差平方和严格下降
+        if 找到下降步:
+            接受新状态，并令 mu ← max(0.3 * mu, 1e-16)
+        else:
+            mu ← 10 * mu
+            若 mu > 1e8 则退出
+~~~
 
 要点与备选：
 
 | 项 | 做法 | 理由 |
 | --- | --- | --- |
-| 停止判据 | `‖Jᵀr‖∞ ≤ 1e-13` 或 `‖Δx‖/‖x‖ < 1e-14` | 论文口径；次数上限只作保险丝 |
-| 线性代数 | **QR/SVD 解最小二乘**，或直接 L-BFGS two-loop | 避免 $J^\mathsf{T}J$ 条件数平方 |
-| 线搜索 | Armijo 回溯（论文用 Hager–Zhang，可后续替换） | 当前只靠 μ 调节，收敛后期步长不受控 |
-| 信赖域 | 仅在 `‖r‖² > 1e-8` 时限制 $s$ | 防止早期把 $s$ 翻倍，又不干扰末期二次收敛 |
+| 停止判据 | `‖Jᵀr‖∞ ≤ 1e-13`；当前实现另以残差平方 `≤1e-32` 或 `sumtInnerIter` 次数上限作保险丝（未实现相对步长判据） | 论文口径；代码以梯度容差为准 |
+| 线性代数 | Householder QR 解堆叠最小二乘 | 避免 $J^\mathsf{T}J$ 条件数平方 |
+| 线搜索 | 检查最多 12 个步长，接受残差平方和严格下降的试探步 | 机制 C 的独立 L-BFGS 使用 Armijo |
+| 信赖域 | 重叠能量大于 $10^{-10}$ 时尺度变化上限 5%，其余情况上限 50% | 通过缩放整步控制尺度变化 |
 | 收尾 | 保留 `refine` / `solveContacts` / `capScale` 兜底，取最大 `cap` | 兼容现有 A/B 开关 `useSumtPolish` |
 | 报告余量 | `reportSink` 由 `1e-12` 降到 `1e-13` | 否则 1e-12 相对余量自身就占门限 9%（$L\approx9$） |
 
@@ -169,32 +176,26 @@ minimizeAugmented(x, a, lambda, ...):
 
 两个关键现象：
 
-1. **值不再随种子和时限漂移**：四个算例在 10 s 与 30 s、不同种子下给出**逐位相同**的结果，
-   证明子问题真的收敛了（改造前 n6s 会随种子在 2.87e-10 ~ 8.03e-10 之间跳）；
-2. **剩下的差距是基准的量化误差**：`Data/0.Baseline.txt` 只保留 10 位小数，
-   量化误差 ±5e-11；四个算例的差值 +2.42e-11 / −3.08e-11 / −1.10e-11 / +4.77e-11 全部落在 ±5e-11 内
-   ——**精度已到测量极限，不可能再小**。
+1. **正确盆地下值不再随种子和时限漂移**：四个算例在回到同一盆地时，10 s 与 30 s、不同种子下给出
+   逐位相同的报告结果（改造前 n6s 的偏差随种子在 2.87e-10 ~ 8.03e-10 之间变化）。
+   n6s 在 10 s 下仍可能落入次优盆地，见 §1.7 的历史记录。
+2. 基准文件保留 10 位小数。四个算例的有符号差值 +2.42e-11 / −3.08e-11 / −1.10e-11 / +4.77e-11
+   均落在舍入到 10 位小数的半个单位内。用该基准无法从这些差值单独推断实际精修误差。
 
 换一组种子（`--seed 777`）复测：等级 0 **20/20**。
 等级 1 抽查（n7s、n7i 各 1 seed）与改造前同级（0.777% / 0.539%），无退化。
 
+> 说明：20/20 是特定种子与时限下的实测；10 s 时限下 n6s 仍可能落入次优盆地（见 §1.6 已知残余），因此单次等级 0 通过并非确定保证。
+
 ### 1.7 验收
 
-- 命令：`python tools/npbench.py bench PackUnequalCircleInSquare --levels 0 --repeat 5 --timeout 10 --no-gate`
-- 通过线：**20/20**（官方口径 `≤ known + 1e-10`），且**每次运行**与基线的差 ≤ **6e-11**
-  （基线 10 位小数的量化上界；按 1e-11 要求永远不会通过）；
-- 稳定性：同一算例在 10 s 与 30 s 下应给出**逐位相同**的值（值随时限漂移 = 精修未收敛）；
-- 回归：等级 1 的相对差距不得变差；
-- 保留 `useSumtPolish=false` 路径，确保能一键回到旧行为做对照。
+- 按 [精修文档 §8](alg1-exact-polish.md#8-验证方法判据与实测) 固定种子和时限。等级 0 要求 20/20 次可行且 $L\le L_{\mathrm{ref}}+10^{-10}$，同时记录逐次绝对边长差作为诊断数据。
+- 对照精修效果时比较同一盆地的结果。随时限改变而进入了不同盆地的运行，单独用于衡量搜索质量。
+- 等级 1 记录官方逐次命中数和相对差距，并与同种子基线对照。`useSumtPolish=false` 用于比较本版本的残差 LM 回退路径。
 
-> **已知残余（不是精度问题）**：10 s 时限下 n6s 仍有概率落进 9.3252 那个次优盆地，
-> 三组独立种子分别是 4/5、5/5、2/5，即 p ≈ 0.8；而 30 s 下 5/5 全部回到 9.3242。
-> 由于等级 0 要求单算例 5/5，P(整级通过) ≈ 0.8^5 ≈ 33%，所以 level 0 仍不稳定。
->
-> 已排除的廉价解释：把 `restartLimit` 从 30 降到 10（更快重启）后，
-> 同一组种子的失败者由 …667 换成 …670，仍是 4/5——**失败只是换了位置，净收益为零**。
-> 这说明瓶颈是盆地采样能力而非重启频率，属机制 C/E 的范围（论文1 的 SRP/阈值接受、
-> 论文3 的交换/循环移位），不是继续调参能解决的。
+> 历史观测中，n6s 在 10 s 下仍有机会落进边长约 9.3252 的次优盆地。三组样本分别命中 4/5、5/5、2/5，合计 11/15；30 s 的一组样本为 5/5。
+> 若把 11/15 当作单次命中率，并假设独立同分布、其余等级 0 算例均命中，则估算整级通过率约为 $(11/15)^5=21.2\%$。样本量有限，记录中应保留各组实际命中数。
+> 同一组种子下，把 `restartLimit` 从 30 降到 10 仍是 4/5，失败种子由 …667 换成 …670。
 
 ---
 
@@ -222,14 +223,15 @@ TPLocalOptimization(X, R):
 
 1. 新增 `energy::minimizeOverlapTwoStage`（[cpp:564](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L564)）。
 2. 第一阶段：用 `minimizeOverlap` 在全圆对能量上跑到粗梯度容差
-   `twoStageCoarseGradTol = 1e-2`，得到大致局部结构与可靠邻接关系。
+   `twoStageCoarseGradTol = 1e-2`（绝对值，不乘 $s_T$），得到大致局部结构与可靠邻接关系。
 3. 构建邻接表：对每个 $i$ 只保留 $j<i$ 且
    $\|p_i-p_j\| < \texttt{twoStageDCut}\cdot s_T$ 的圆对，默认 `twoStageDCut = 4.0`。
 4. 第二阶段：`minimizeOverlap` 只对邻接圆对加**全部四面墙**做高精度 L-BFGS，
-   梯度容差 `twoStageFineGradTol = 1e-13`。
+   梯度容差 `twoStageFineGradTol = 1e-13`（绝对值，不乘 $s_T$）。
 5. 返回前重新计算一次**全圆对**能量（[cpp:369](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L369)），
    如果全量能量高于邻接表能量，说明出现了表外重叠，用剩余预算做全圆对优化。最终保留全量能量
    较低的布局，候选上报前经过 `exactPolish` 和 `verify`。
+6. 当前代码中两阶段容差直接按绝对梯度使用；单阶段路径使用 `energyGradTol * s_T`（见 §7 的单位说明）。
 
 ### 2.3 接入位置与边界
 
@@ -280,7 +282,7 @@ loop:
 
 旧版 `basin::hop` 的接受逻辑用**相对边长** $\Delta=s_{\text{cur}}/s_{\text{cand}}-1$：
 $\Delta<-\texttt{acceptTol}$ 时接受，或满足
-`allowWorsening && Δ ≤ θ && L_cand ≤ (1+θ_max)L_best` 时有限恶化接受，`θ_max = 0.005`。
+`allowWorsening && acceptTol < Δ && Δ ≤ θ && L_cand ≤ (1+θ_max)L_best` 时有限恶化接受，`θ_max = 0.005`。
 阈值反馈结构本来就与论文一致（接受/拒绝累计计数、×0.75 或 ÷0.75、截到 $[10^{-5},5\times10^{-3}]$），
 差异只在度量：论文用固定容器下的能量，我们用可行解的边长。
 
@@ -312,34 +314,34 @@ $\Delta<-\texttt{acceptTol}$ 时接受，或满足
 1. 以当前最好可行解的尺度为基准，令目标尺度
    $s_T=\min\{s_{\max},s_{\text{best}}(1+\texttt{energyTargetStep})\}$，再固定 $s_T$。
    $s_{\max}$ 是由最大圆和总面积给出的尺度上界。
-2. 首次尝试从 `best` 的圆心出发；后续尝试以 `energyRandomStartProb`（默认 0.5）的概率改用
-   $s_T$ 下的随机装填作为起点，避免始终被当前次优拓扑吸住。固定 $s_T$ 下用独立的 L-BFGS
+2. 每次调用的首次目标尝试，以及更新 `best` 后的首次尝试，从 `best` 的圆心出发。连续失败后的下一次尝试
+   以 `energyRandomStartProb`（默认 0.5）的概率使用随机圆心。随机圆心按各圆的墙内区间采样，允许圆对重叠。
+   固定 $s_T$ 下用独立的 L-BFGS
    (`energy::minimizeOverlap`，[cpp:435](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L435))
    最小化重叠能量，得到当前能量 $E$。单阶段路径使用 $10^{-13}s_T$ 的梯度容差。
-3. 内层重复：对当前圆心施加幅度 `energyPerturb * s_T` 的随机扰动，再局部最小化，
-   得到 $Y$；按论文的 $\Delta E<Th_E$ 且 $\Delta E\ne0$ 规则接受，接受/拒绝计数反馈调节
+3. 内层用 URP 或 SRP 扰动当前圆心，再局部最小化得到 $Y$。URP 的坐标幅度为 `energyPerturb * s_T`。
+   按 $\Delta E<Th_E$ 且 $\Delta E\ne0$ 的规则接受，用接受与拒绝计数调节
    `energyTheta`。这里允许 $E(Y)>0$ 的状态成为当前解。
 4. $E\le\texttt{energyFeasibleTol}\cdot s_T^2$ 只用于提前结束内层搜索，不再作为唯一成功条件。
-   每次目标尝试结束后都会对 `bestPos` 计算 `capScale`；只要 `capScale > best.s`，就用浅精修
-   恢复可行尺度，再 `verify`、上报。这样即使内层仍停在 $E>0$ 的局部极小，也能把已经进入的
-   更好接触拓扑提取出来。
+   目标尝试结束且仍有时间时，对 `bestPos` 计算 `capScale`；若 `capScale > best.s`，就用浅精修
+   恢复可行尺度。精修后仍严格改善且通过 `verify` 时更新并上报 `best`，因此 $E>0$ 的中间布局也可能提供可行改进。
 5. 严格改善时增大目标步长，失败时缩小实际尝试的步长；下一目标等于刚失败的目标时结束该次搜索。
 6. 外层目标步长默认从 1% 起步，范围 $[0.02\%,2\%]$，成功时 ×1.5、失败时 ×0.5。
 
 实现边界：
 
-- 初始压密后，从扣除深精修余量的剩余搜索预算中预留 **5%**（`energySearchFraction = 0.05`）
-  给尾段完整版；另外主循环允许使用 **10%** 的额外时间片预算
-  （`energyBurstBudgetFraction = 0.10`）运行完整版。
+- 初始压密后，`useFullEnergySearch` 开启且剩余搜索时间超过 1000 ms 时，从扣除深精修余量后的预算
+  中预留 **5%**（`energySearchFraction = 0.05`）给完整版尾段。主循环时间片的累计上限为同一预算基数的
+  **10%**（`energyBurstBudgetFraction = 0.10`）。
 - 主循环连续失败达到 `energyBurstEveryFailures`（默认 10）的倍数时触发一次 C 时间片，
   单次最多 `energyBurstMs = 80` ms，并从累计的 burst 预算中扣除；如果时间片改进了 `best`，
-  就把 `current` 同步到新的最好解并清空失败计数，让主循环从新拓扑继续。
+  就把 `current` 同步到新的最好解，并重置失败与空隙计数、接受和拒绝计数、算子和阈值。
 - 时间片受 `mainTimeLeft` 限制，因此不会吃掉 5% 的尾段保留；尾段的 SRP 与 L-BFGS 仍有独立截止时间。
 - 完整版只使用 `namespace energy` 的能量、解析梯度和 L-BFGS。它**没有**调用 A 的
   `fit::buildPenalty` / `fit::minimizeAugmented`；只在 `capScale` 提取出更好圆心布局后，使用现有的浅精修做可行化收尾。
   两套公式仍然保持独立。
 - 报告安全门不变：完整版允许不可行中间解，但只有 `verify` 通过的可行布局才会被上报。
-- 参数起点按论文：$ThE_0=10^{-4}$、$\mu=0.75$（论文2；论文1 为 0.6）、$\rho=0.5$，并按第 7 节除以 $s_T^2$ 归一化。
+- 参数起点按论文：$ThE_0=10^{-4}$、$\mu=0.75$（论文2；论文1 为 0.6）、$\rho=0.5$，按 $\texttt{energyTheta}\cdot s_T^2$ 换算实际接受阈值。
 
 初步结果（`--no-gate`）：
 
@@ -411,7 +413,7 @@ SRP(X, n, eta, Imax, m, sigma, beta):
    为假时使用论文的 URP：每个坐标加 `energyPerturb * sTarget` 的均匀扰动。
    两种扰动之后都接一次独立 L-BFGS 局部优化，再按机制 C 的 `ΔE < ThE` 接受。
 3. 扰动类型自适应切换：初始 Flag 为 URP（与论文 `Flag=1` 一致）；一次固定尺度目标尝试没有产生
-   更好的可行解时，切换 URP/SRP；成功时保持当前类型。
+   更好的可行解且还有下一次目标尝试时，切换 URP/SRP；成功时保持当前类型。
 4. SRP 的强度按论文周期函数
    $\eta(t)=\eta_{\min}+\frac{\eta_{\max}-\eta_{\min}}2[1+\sin(2\pi t/T)]$
    取值；本实现中 $t$ 在每次 `fullEnergySearch` 调用内累计，每次 SRP 调用内部再按 $\beta$ 衰减。
@@ -429,7 +431,7 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 
 ### 4.4 风险与实测
 
-SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估，**比一次 URP 贵两个数量级**。
+默认一次 SRP 最多做 50 轮、每轮最多 5 步梯度下降，即最多 250 次能量和梯度评估。URP 只采样位移，之后两种路径均做局部优化。
 它只运行在完整 C 的尾段与主循环时间片预算内，并受剩余时间检查限流；若调大
 `energySearchFraction` 或 `energyBurstBudgetFraction`，需要重新评估它会挤占掉多少阈值搜索迭代。
 
@@ -466,7 +468,7 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 论文结论："结合对象跳移、交换和循环移位后，装填率可显著提高"；空隙半径随 $N$ 约按 $N^{-1/2}$ 缩小——
 这解释了为什么 $n=7$ 还能靠运气撞到最优，$n\ge12$ 就几乎不可能。
 
-### 5.2 我们的现状
+### 5.2 改造前的现状（基线 commit `217d5b2`）
 
 `geom::jumpToGap`（[cpp:204](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L204)）：
 
@@ -480,13 +482,13 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 
 | 步骤 | 实现要点 | 备注 |
 | --- | --- | --- |
-| 接触图 | 间隙 $\omega \le \epsilon_c$（归一化单位，建议 $10^{-6}$）视为接触；墙面单独建节点 | 复用 `capScale` 的间隙定义 |
-| 空隙枚举 | 用半边遍历枚举圆接触图的有界面，在每个面边界上求三圆外切；另枚举两圆一墙和一圆两墙 | 内部面的边界可以有四个或更多圆 |
-| 解析求解 | 三圆相切用带符号曲率线性化（Soddy/Descartes），回代验根 | 论文 §c 给了完整推导与符号约定，可直接照抄 |
-| 候选筛选 | $V_1$ 全部候选 → 与所有圆/墙做碰撞检查 → 按半径降序贪心得到 $V_2$ | 复杂度 $O(K^2)$，$K$ 小可接受 |
-| 跳移 | 源类别 × 目的类别，按半径降序配对，$\lambda=1$ 取最大可容纳 void | 与论文一致；可先只实现"全部→全部" |
-| 交换 | 只在**半径相近**的对上尝试（论文说半径差太大通常无益），交换后立即 `compact` | 每次交换要压密，成本高，需限次 |
-| 循环移位 | 沿接触链（每个圆取下一个接触邻居）轮转位置，长度 3–6，之后 `compact` | 论文未给完整调度，需自己定协议 |
+| 接触图 | 间隙 $\omega \le \texttt{contactTol}$（默认 $10^{-6}$）视为接触；当前只用圆–圆接触边构造半边图，墙面不单独建节点 | 墙面组合在下面两类空隙中另行枚举 |
+| 空隙枚举 | 用半边遍历枚举圆接触图的有界面，在每个面边界上求三圆外切；另枚举两圆一墙（要求两圆存在接触边且都贴墙）和一圆两墙 | 内部面的边界可以有四个或更多圆 |
+| 解析求解 | 三圆相切用线性消元后解一元二次方程并回代验根（当前实现未使用 Soddy/Descartes 带符号曲率） | 数值残差容差 `ResidualTol = 1e-7` |
+| 候选筛选 | `findVoids` 生成全部相切候选（$V_1$），经全部圆/墙碰撞检查、去重后按半径降序排序；**当前未实现** $V_2$ 贪心互不重叠筛选，`jumpIntoVoid` 直接遍历排序后的候选 | 与代码一致；$V_2$ 见 alg1-large-n.md §2.3 的缺口 |
+| 跳移 | 当前只实现"全部→全部"：源圆按接触数降序、半径升序取候选，目的 void 按半径降序取最大可容纳 | 源/目的分类尚未实现（见 alg1-large-n.md §2.3） |
+| 交换 | 只在**半径相近且当前接触**的对上尝试（论文说半径差太大通常无益），交换后立即 `compact` | 每次交换要压密，成本高，需限次 |
+| 循环移位 | 沿接触链（每个圆取下一个接触邻居）轮转位置，长度 3–5（`chainLimit = 5`），之后 `compact` | 论文未给完整调度，需自己定协议 |
 
 落地情况（`namespace moves`）：新增解析相切求解 `tangentThree`（三圆）、`tangentTwoWall`（两圆+墙）、
 `tangentCorner`（一圆两墙）。`findVoids` 检查三圆相切候选的圆心是否在对应面内，再检查全部圆和墙，
@@ -496,8 +498,8 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 
 **实测发现（重要）**：在压密后的布局上，三圆相切产生的空隙半径**普遍小于最小圆半径**
 （n8s：最大空隙 0.067 vs 最小圆所需 0.071），因此在当前尺度下 `jumpIntoVoid` **0/1000 次成功**。
-补救：`jumpIntoVoid` 按两级尺度尝试——先当前缩小尺度，再 `(1 - voidShrinkTol=0.15)` 的尺度；
-第二级放行后压密需把损失的尺度赢回来。加入后空隙跳移约 20% 成功，交换约 85%，循环移位只在两者都失败时触发。
+`jumpIntoVoid` 按两级尺度尝试，先用缩小后的尺度 $s_0$，再试 $s_0(1-\texttt{voidShrinkTol})$，其中 `voidShrinkTol` 默认 0.15。
+第二级放行后靠压密恢复尺度。加入后空隙跳移约 20% 成功，交换约 85%，循环移位只在两者都失败时触发。
 
 同种子对比（984735279–283，n7–n9，各 5 次）：
 
@@ -524,7 +526,7 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 | B | `TPLocalOptimization` 两阶段 | `energy::minimizeOverlapTwoStage` [cpp:564](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L564)；`basin::fullEnergySearch` 的 `localMinimize` [cpp:2123](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2123) | 已实现；触发于 $n\ge32$，作用于固定尺度能量局部优化 |
 | C | 算法 4 阈值接受 | `energy::overlapEnergy` [cpp:421](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L421)；`energy::minimizeOverlap` [cpp:435](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L435)；`basin::fullEnergySearch` [cpp:2106](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2106)；主循环接受分支 [cpp:2325](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2325)；主循环 C 时间片 [cpp:2381-2392](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2381-L2392) | 探针版 + 完整版 + 主循环时间片均已实现 |
 | D | 算法 3 SRP | `energy::sequentialRandomPerturb` [cpp:599](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L599)；`basin::fullEnergySearch` 中 URP/SRP 自适应切换 [cpp:2162-2228](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2162-L2228) | 已实现；SRP 在完整 C 的尾段/时间片中启用 |
-| E | 空隙 + 跳移/交换/移位 | `geom::jumpToGap` [cpp:208](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L208)；`moves::jumpIntoVoid` / `swapCircles` / `cyclicShift` [cpp:931](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L931) | 已实现（2026-12-14）；主循环 gap 分支使用 |
+| E | 空隙 + 跳移/交换/移位 | `geom::jumpToGap` [cpp:208](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L208)；`moves::jumpIntoVoid` / `swapCircles` / `cyclicShift` [cpp:931](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L931) | 已实现（2026-12-14）；主循环 gap 分支使用；V2 筛选未实现 |
 
 ---
 
@@ -536,11 +538,11 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 
 | 论文量 | 换算 | 说明 |
 | --- | --- | --- |
-| 扰动强度 $\eta_0=0.8$ | $0.8\,s$ | 论文对所有坐标统一取值；**我们是 `alpha*a_i*s`（按圆半径缩放）**，这是与论文的实质差异 |
+| URP 扰动强度 $\eta_0=0.8$ | $0.8\,s_T$ | 完整版 C 给所有坐标使用同一幅度。台球主循环的 `randomPerturb` 另用 `alpha*a_i*s` |
 | SRP 强度 $0.2/0.45$ | $0.2\,s/0.45\,s$ | 完整 C 中 SRP 的周期强度区间 |
 | `d_cut = 4.0` | $4.0\,s$ | 单位是半径；用于邻接表 |
-| 能量阈值 $E<10^{-25}$ | $10^{-25}\,s^2$ | $E$ 是长度平方和，长度按 $s$ 缩放 |
-| 梯度容差 $10^{-13}$ | $10^{-13}\,s$ | $\nabla E$ 的量纲是长度 |
+| 论文近可行能量 $E<10^{-25}$ | $10^{-25}\,s_T^2$ | 代码按 $10^{-20}s_T^2$ 提前停止内层，最终结果经过几何复核 |
+| 梯度容差 $10^{-13}$ | $10^{-13}\,s$ | $\nabla E$ 的量纲是长度；单阶段路径使用 `energyGradTol * s_T`，两阶段 B 当前使用绝对值（见 §2.2） |
 | 阈值 `ThE=1e-4` | $10^{-4}s^2$ | 与能量同量纲 |
 
 实现时建议**统一在归一化单位下重新标定**，只借用论文的"数量级"和"相对比例"，不直接照搬常数。
@@ -551,13 +553,13 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 
 | 步 | 内容 | 依赖 | 预期 | 验收 |
 | --- | --- | --- | --- | --- |
-| 1 | **A**：SUMT 子问题解到 1e-13 | 无 | 等级 0 → 20/20，余量 10× | `--levels 0 --repeat 5 --timeout 10`，每次 ≤1e-11 |
+| 1 | **A**：SUMT 子问题使用 $10^{-13}$ 梯度容差 | 无 | 降低同一盆地的精修误差 | 等级 0 按官方口径统计 20/20，另记录逐次边长差 |
 | 2 | **E**：解析空隙 + 跳移 | 无 | 等级 1 差距下降 | `n7..n15` 相对差距、5 seeds 中位数 |
 | 3 | E：交换 + 循环移位 | 步 2 | 等级 1 命中率 | 同上 + 单算例 30 s 收敛曲线 |
-| 4 | **D**：SRP（已落地，见 §4；在完整 C 尾段与 URP 自适应切换） | 独立能量梯度 | 跨盆地能力 | 等级 1 命中次数（目标 ≥36/90） |
+| 4 | **D**：SRP（已落地，见 §4；在完整版 C 的尾段和时间片中与 URP 自适应切换） | 独立能量梯度 | 跨盆地能力 | 等级 1 命中次数（目标 ≥36/90） |
 | 5 | **B**：两阶段局部优化（已落地，见 §2；固定尺度能量 L-BFGS） | 独立能量梯度 | 大 n 的局部优化成本 | `n=32/50` 下完整 C 尾段的耗时与最终 best 不退化 |
 
-统一度量（每次改动都记）：等级 0 的 20/20 与每次偏差、等级 1 的 18 个算例 × 5 seeds 的"≤1e-10 命中次数"与相对差距中位数。
+验收口径见 [精修文档 §8](alg1-exact-polish.md#8-验证方法判据与实测)。等级 0、1 按可行且 $L\le L_{\mathrm{ref}}+10^{-10}$ 统计逐次命中数，分别要求 20/20、至少 36/90。另记录逐次边长差和实例级相对差距中位数。
 建议沿用 `tools/npbench.py` + `Test/` 报告，避免只看单点数字。
 
 ---
@@ -568,7 +570,7 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 2. **论文 3 是圆形容器**：方形需要补"两圆+一条墙""一圆+两墙（角点）"两类相切分支，论文明确把方形容器列为后续工作。
 3. **允许重叠的表示会带来不可行中间解**：C 的完整版会有 $E>0$ 的中间状态，但只有 `verify` 通过的可行布局才会被上报；探针版仍然只接受可行候选。
 4. **不要用"调迭代次数"凑门限**：2026-12-14 的 A/B 已证明它会按下葫芦浮起瓢（见 1.4）。
-5. **SRP 的代价**：250 次梯度评估/次，当前只在完整 C 的尾段与主循环时间片内限流运行；小样本 A/B 尚未显示稳定增益（4.4）。
+5. **SRP 的代价**：每次最多 250 次梯度评估，当前只在完整 C 的尾段与主循环时间片内限流运行；小样本 A/B 尚未显示稳定增益（4.4）。
 6. **交换/移位的代价**：每次都要压密，必须限制候选数，否则盆地跳跃次数塌缩。
 7. **B 的作用范围**：邻接表两阶段只用于完整 C 的固定尺度 L-BFGS；A 的稠密 SUMT 和 `exactMaxCircles=40` 限制没有因此改变。
 
@@ -587,9 +589,9 @@ SRP 每次调用要算 $m=5$ 次梯度、共 50 轮 = 250 次能量/梯度评估
 
 **论文**（中文转写在 `paper/`，本仓库不跟踪）：
 
-- 论文1：Lai, Hao, Xiao, Glover. *Perturbation-Based Thresholding Search for Packing Equal Circles and Spheres.* INFORMS JoC 35(4), 2023. 详见 `paper/1_中文转写.md` §4.2（局部优化）、§4.3（URP/SRP）、§4.4（算法 4）、§4.5（算法 5）、表 3（参数）。
-- 论文2：Lai, Hao, Yue, Lü, Fu. *Iterated Dynamic Thresholding Search for Packing Equal Circles into a Circular Container.* EJOR 299(1), 2022. 详见 `paper/2_中文转写.md` §3.2（两阶段）、§3.4（算法 3）、§3.5（算法 4）、§4.1（参数表）。
-- 论文3：Specht. *A precise algorithm to detect voids in polydisperse circle packings.* Proc. R. Soc. A 471:20150421, 2015. 详见 `paper/3_中文转写.md` §c（空隙检测与三圆相切）、§e（跳移策略）、§f（膨胀压密）、§g（交换启发式）。
+- 论文1：Lai, Hao, Xiao, Glover. *Perturbation-Based Thresholding Search for Packing Equal Circles and Spheres.* INFORMS JoC 35(4), 2023. 详见 [论文 1 中文转写](../paper/1_中文转写.md) §4.2（局部优化）、§4.3（URP/SRP）、§4.4（算法 4）、§4.5（算法 5）、表 3（参数）。
+- 论文2：Lai, Hao, Yue, Lü, Fu. *Iterated Dynamic Thresholding Search for Packing Equal Circles into a Circular Container.* EJOR 299(1), 2022. 详见 [论文 2 中文转写](../paper/2_中文转写.md) §3.2（两阶段）、§3.4（算法 3）、§3.5（算法 4）、§4.1（参数表）。
+- 论文3：Specht. *A precise algorithm to detect voids in polydisperse circle packings.* Proc. R. Soc. A 471:20150421, 2015. 详见 [论文 3 中文转写](../paper/3_中文转写.md) §c（空隙检测与三圆相切）、§e（跳移策略）、§f（膨胀压密）、§g（交换启发式）。
 
 **代码**：[PackUnequalCircleInSquare.cpp](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp)。
 
