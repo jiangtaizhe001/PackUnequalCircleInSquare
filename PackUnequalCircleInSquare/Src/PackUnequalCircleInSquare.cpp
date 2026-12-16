@@ -88,6 +88,10 @@ struct Params {
 	Coord energyThetaFactor = 0.75;
 	bool useFullEnergySearch = true; // mechanism C, complete fixed-container search.
 	Coord energySearchFraction = 0.05; // tail share of the time budget reserved for it.
+	Coord energyBurstBudgetFraction = 0.10; // extra main-loop C budget, as a share of time.
+	int energyBurstEveryFailures = 10;      // trigger a C burst after this many failures.
+	long long energyBurstMs = 80;           // maximum duration of one in-loop C burst.
+	Coord energyRandomStartProb = 0.5;      // probability of a random-packing restart in C.
 	Coord energyTargetStep = 0.01;     // initial relative increase of the target scale.
 	Coord energyTargetStepMin = 0.0002;
 	Coord energyTargetStepMax = 0.02;
@@ -2110,6 +2114,7 @@ void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common:
 	if (!(targetStep > 0.0) || n <= 1) { return; }
 	bool useSrpNow = false; // the paper starts with URP (Flag = 1).
 	long long srpT = 0;
+	long long targetAttempts = 0;
 
 	while (restMilliSec() > 0 && best.s < sMax * (1.0 - pr.boundTol)) {
 		const Coord sTarget = common::min2(sMax, best.s * (1.0 + targetStep));
@@ -2125,7 +2130,24 @@ void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common:
 				pr.energyLocalIter, pr.energyGradTol * sTarget);
 		};
 
-		common::Positions current = best.p;
+		common::Positions current;
+		if (targetAttempts > 0 && pr.energyRandomStartProb > 0.0
+			&& rng.random01() < pr.energyRandomStartProb) {
+			current.resize(static_cast<size_t>(n));
+			for (int i = 0; i < n; ++i) {
+				const Coord margin = a[i] * sTarget;
+				if (margin < 0.5) {
+					current[i][0] = rng.randomIn(margin, 1.0 - margin);
+					current[i][1] = rng.randomIn(margin, 1.0 - margin);
+				} else {
+					current[i][0] = 0.5;
+					current[i][1] = 0.5;
+				}
+			}
+		} else {
+			current = best.p;
+		}
+		++targetAttempts;
 		Coord currentE = localMinimize(current);
 		common::Positions bestPos = current;
 		Coord bestE = currentE;
@@ -2182,13 +2204,18 @@ void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common:
 		}
 
 		if (restMilliSec() <= 0) { break; }
-		if (found) {
-			common::Layout candidate(bestPos, sTarget);
+		// Do not require the inner search to reach E = 0 exactly.  If its best center layout
+		// already supports a larger feasible scale, convert it now; this is what lets an
+		// almost-feasible state from a different contact topology feed back into the search.
+		const Coord cap = geom::capScale(bestPos, a);
+		if (cap > best.s) {
+			common::Layout candidate(bestPos, cap);
 			fit::exactPolish(candidate, a, pr, restMilliSec, false);
 			CenterCoords output;
 			if (candidate.s > best.s && verify(candidate, output)) {
 				best = candidate;
 				report(output, rMax / best.s);
+				targetAttempts = 0;
 				targetStep = common::min2(pr.energyTargetStepMax,
 					targetStep * pr.energyTargetGrow);
 				continue;
@@ -2243,9 +2270,13 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	// Split the remaining search budget between basin hopping and fixed-scale energy search.
 	long long energyReserve = 0;
 	const long long phaseStart = searchTimeLeft();
-	if (pr.useFullEnergySearch && a.size() > 1 && phaseStart > 1000) {
+	const bool energyEnabled = pr.useFullEnergySearch && a.size() > 1 && phaseStart > 1000;
+	long long burstBudgetLeft = 0;
+	if (energyEnabled) {
 		const Coord fraction = common::max2(0.0, common::min2(0.9, pr.energySearchFraction));
 		energyReserve = static_cast<long long>(fraction * static_cast<Coord>(phaseStart));
+		const Coord burstFraction = common::max2(0.0, common::min2(0.9, pr.energyBurstBudgetFraction));
+		burstBudgetLeft = static_cast<long long>(burstFraction * static_cast<Coord>(phaseStart));
 	}
 	const TimeLeft mainTimeLeft = [&]() { return searchTimeLeft() - energyReserve; };
 
@@ -2343,6 +2374,34 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		if (jumped) { ++gapIdle; }
 		++failures;
 		useGap = !useGap;
+
+		// Mechanism C is also given short, stagnation-triggered windows inside the main loop.
+		// A burst is capped both by the remaining C budget and by the time before the tail reserve,
+		// so it cannot eat into the final fixed-scale search or the deep polish margin.
+		if (energyEnabled && pr.energyBurstMs > 0 && pr.energyBurstEveryFailures > 0
+			&& failures % pr.energyBurstEveryFailures == 0
+			&& burstBudgetLeft > 0 && mainTimeLeft() > 0) {
+			const long long beforeRemaining = searchTimeLeft();
+			long long allowed = mainTimeLeft();
+			if (burstBudgetLeft < allowed) { allowed = burstBudgetLeft; }
+			if (pr.energyBurstMs < allowed) { allowed = pr.energyBurstMs; }
+			if (allowed > 0) {
+				const long long stopAt = beforeRemaining - allowed;
+				const TimeLeft sliceTime = [&]() { return searchTimeLeft() - stopAt; };
+				const Coord previousBest = best.s;
+				fullEnergySearch(a, best, rng, pr, rMax, sliceTime, verify, report);
+				burstBudgetLeft -= (beforeRemaining - searchTimeLeft());
+				if (best.s > previousBest) {
+					current = best;
+					failures = accepted = rejected = 0;
+					gapIdle = 0;
+					useGap = false;
+					theta = pr.thetaInitial;
+					energyTheta = pr.energyThetaInitial;
+					continue;
+				}
+			}
+		}
 	}
 
 	// Complete mechanism C: fixed-container energy search with infeasible intermediate layouts.

@@ -193,9 +193,16 @@ PackUnequalCircles(r, seed, deadline):
 
 主循环结束后还会预留一小部分时间运行机制 C 的**完整版**（§3.3）：固定一个略大于当前最好解的尺度
 $s_T$，允许 $E>0$ 的不可行中间解，用独立能量梯度做 L-BFGS 局部优化，并按 $Th_E$ 接受候选；
-重叠能量低于容差后，先按几何约束恢复可行尺度，再经 `verify` 上报改善。默认从扣除深精修
-余量后的搜索预算中预留 5%，由 `Params::useFullEnergySearch` 和 `Params::energySearchFraction` 控制。
+重叠能量低于容差只用于提前停止内层；每次目标尝试后都会检查圆心布局的 `capScale`，只要它高于
+`best.s`，就浅精修、复核并上报。默认从扣除深精修余量后的搜索预算中预留 5%，由
+`Params::useFullEnergySearch` 和 `Params::energySearchFraction` 控制。
 目标尺度受几何上界限制，失败后缩小步长，直到无法产生更低的目标。
+
+机制 C 还以短时间片方式嵌入主循环：连续失败每达到 `energyBurstEveryFailures`（默认 10）的倍数，
+就在不挤占尾段保留的前提下运行一次完整版，单次最多 `energyBurstMs`（默认 80 ms），累计额外
+预算由 `energyBurstBudgetFraction`（默认 10%）限制。若时间片改进了最好解，就把 `current` 同步为
+新最好解并清空失败计数。完整版的重复目标尝试会以 `energyRandomStartProb`（默认 0.5）的概率从
+随机装填开始，避免始终被当前次优拓扑吸住。
 
 完整版的内层扰动在 URP 与 SRP（机制 D）之间自适应切换：SRP 每轮做小幅随机扰动，随后执行
 若干步固定步长的能量梯度下降，并随轮数衰减扰动强度；一次固定尺度尝试没有产生更好的可行解时
@@ -204,6 +211,9 @@ $s_T$，允许 $E>0$ 的不可行中间解，用独立能量梯度做 L-BFGS 局
 当 $n\ge\texttt{twoStageMinCircles}$（默认 32）时，完整版 C 的每个局部优化改为机制 B 的两阶段
 L-BFGS：先用全圆对跑到粗容差 `1e-2`，再建立 $d_{\text{cut}}=4s_T$ 的邻接表并加全部墙面项跑到
 `1e-13`。细阶段结束后检查全量能量，发现邻接表之外的重叠时用剩余预算做全圆对优化。
+
+更面向大规模实例的增量机制（外层多起点、固定尺度 DTS 预算、松散度/分类跳移、L-BFGS 化 SUMT 等）
+见 [alg1-large-n.md](alg1-large-n.md)。
 
 ## 6. 初始参数与验证
 
