@@ -16,6 +16,12 @@
 #include <atomic>
 #include <mutex>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -136,6 +142,58 @@ void init() {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 }
 
+#if defined(_WIN32)
+static bool writeAll(HANDLE handle, const char* bytes, size_t count) {
+	while (count > 0) {
+		const DWORD chunk = static_cast<DWORD>((count > 0x40000000u) ? 0x40000000u : count);
+		DWORD written = 0;
+		if (!WriteFile(handle, bytes, chunk, &written, nullptr) || written == 0) { return false; }
+		bytes += written;
+		count -= written;
+	}
+	return true;
+}
+
+// Several solver processes may share one log when npbench runs with --jobs > 1.  The
+// process-local mutex around this call cannot serialize those processes, so take an exclusive
+// byte-range lock (released by Windows if the process dies), seek to the end while holding it,
+// and emit the complete record before unlocking.
+static void appendLogLine(const string& path, const string& line) {
+	HANDLE handle = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) { return; }
+
+	OVERLAPPED lock = {};
+	if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &lock)) {
+		LARGE_INTEGER end = {};
+		if (SetFilePointerEx(handle, end, nullptr, FILE_END)) {
+			writeAll(handle, line.data(), line.size());
+		}
+		OVERLAPPED unlock = {};
+		UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &unlock);
+	}
+	CloseHandle(handle);
+}
+#else
+static void appendLogLine(const string& path, const string& line) {
+	const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
+	if (fd < 0) { return; }
+	while (::flock(fd, LOCK_EX) != 0) {
+		if (errno != EINTR) { ::close(fd); return; }
+	}
+	size_t offset = 0;
+	while (offset < line.size()) {
+		const ssize_t written = ::write(fd, line.data() + offset, line.size() - offset);
+		if (written > 0) { offset += static_cast<size_t>(written); }
+		else if (written < 0 && errno == EINTR) { continue; }
+		else { break; }
+	}
+	::flock(fd, LOCK_UN);
+	::close(fd);
+}
+#endif
+
 PackUnequalCircleInSquareTester::Status test(const PackUnequalCircleInSquare& input, long long secTimeout, int randSeed,
 	const std::string& exeName, const std::string& instanceName, Len bestColorNum) {
 	PackUnequalCircleInSquareTester tester(input);
@@ -166,11 +224,12 @@ PackUnequalCircleInSquareTester::Status test(const PackUnequalCircleInSquare& in
 	string logPath(LogFileDir + exeName + LogFileName);
 	static mutex logFileMutex;
 	lock_guard<mutex> logFileGuard(logFileMutex);
-	ofstream log(logPath, ios::app);
-	log.precision(OutputDigitNum);
-	log << instanceName << '\t' << randSeed << '\t' << status.sqaureLen << '\t'
+	ostringstream record;
+	record.precision(OutputDigitNum);
+	record << instanceName << '\t' << randSeed << '\t' << status.sqaureLen << '\t'
 		<< Timer::msDuration(begTime, tester.getReportTime()) << '\t'
-		<< status.circleNumDiff << endl;
+		<< status.circleNumDiff << '\n';
+	appendLogLine(logPath, record.str());
 
 	return status;
 }

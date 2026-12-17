@@ -74,12 +74,13 @@ class ProblemConfig:
     viol_cols: Optional[List[int]] = None  # 违约量列号, None 表示从 obj/time 之后全部
     std: str = "c++17"
     flags: List[str] = field(default_factory=list)
+    process_safe_log: bool = False      # Tester 是否用跨进程锁串行化 run.log 追加
 
 
 # 已知问题的默认约定; 未登记的问题会被自动发现并使用通用默认值。
 PROBLEM_REGISTRY: Dict[str, ProblemConfig] = {
     "MaxNumber": ProblemConfig(exe="mn", sense="max"),
-    "PackUnequalCircleInSquare": ProblemConfig(exe="pucs", sense="min"),
+    "PackUnequalCircleInSquare": ProblemConfig(exe="pucs", sense="min", process_safe_log=True),
 }
 
 
@@ -380,7 +381,9 @@ def do_run(problem_dir: Path, cfg: ProblemConfig, root: Path, *, exe: Optional[s
     base_seed = seed if seed is not None else random.randrange(1, 1 << 30)
     print(f"[run] 问题={problem_dir.name} 可执行={exe_name}.exe 算例数={len(instances)} "
           f"基准种子={base_seed} 方向={cfg.sense} jobs={jobs}")
-    if jobs > 1:
+    if jobs > 1 and cfg.process_safe_log:
+        print("[run] jobs>1 并行运行；Tester 已用跨进程文件锁保护 run.log 追加")
+    elif jobs > 1:
         print("[run] 注意: jobs>1 时多个进程会同时追加同一个 run.log, Windows 下不保证写入原子性, "
               "可能出现日志行丢失(表现为 feasible 计数偏少); 追求准确请用 --jobs 1(默认)")
 
