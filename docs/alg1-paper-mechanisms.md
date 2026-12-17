@@ -472,7 +472,7 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 
 `geom::jumpToGap`（[cpp:208](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L208)）：
 
-- 按"近接触数降序、半径升序"取前 5 个圆 + 1 个随机圆；
+- 按"近接触数降序、半径升序"取前 5 个圆（$n\le5$ 时为全部圆），再均匀随机抽一个圆，只有它不在前 5 个中时才补入；
 - 在 $8\sim24$ 的内部**网格**上采样，取"到墙与其余圆的净空最大"的点；
 - 试移后要求 `capScale ≥ s0`（即缩小后的尺度下可行）。
 
