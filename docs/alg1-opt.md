@@ -41,7 +41,7 @@ $$
 $$
 
 - 取 $\varepsilon=\texttt{acceptTol}=10^{-6}$。$\Delta<-\varepsilon$ 时接受为 `current`。开启 `allowWorsening` 且 $\varepsilon<\Delta\le\theta$、$L_Y\le(1+\theta_{\max})L_{\mathrm{best}}$ 时，也接受。拒绝容差内的等值候选。与历史最好边长的比较限制了连续多次接受恶化时的偏离程度。
-- 有效候选的接受与拒绝分别计入 $N_a,N_r$。当 $N_a>\rho N_r$ 时令 $\theta\gets\mu\theta$，否则令 $\theta\gets\theta/\mu$，其中 $0<\mu<1$。将结果截到 $[\theta_{\min},\theta_{\max}]$。计数在一次重启内累计。无效候选仅计入连续无改进次数。
+- 有效候选的接受与拒绝分别计入 $N_a,N_r$。当 $N_a>\rho N_r$ 时令 $\theta\gets\mu\theta$，否则令 $\theta\gets\theta/\mu$，其中 $0<\mu<1$。将结果截到 $[\theta_{\min},\theta_{\max}]$。计数在两次重启之间累计；机制 C 时间片改进 `best` 时，接受/拒绝计数与失败计数一并重置。无效候选仅计入连续无改进次数。
 - 只要候选经物理尺寸复核且边长严格改善，就更新 `best`。这个决定与是否替换 `current` 分开。对照实验可关闭有限恶化接受。
 
 代码默认 $\theta_0=0.001$、$\theta_{\min}=10^{-5}$、$\theta_{\max}=0.005$、$\mu=0.75$、$\rho=0.5$。这些参数用于相对边长阈值路径。如果候选普遍在恢复到接近原密度前就用完碰撞预算，应先检查缩小比例和压密预算。参考 [论文 1 的阈值反馈](../paper/1.md#52-阈值反馈)和 [论文 2 的动态阈值搜索](../paper/2.md#5-dts动态阈值搜索)。
@@ -58,7 +58,7 @@ $$
 
 主循环使用 [alg1.md §5](alg1.md#5-盆地跳跃主循环) 的流程。`useEnergyAcceptance = false` 只切换本文件 §2 的接受口径。完整版机制 C 的主循环时间片和尾段由 `useFullEnergySearch` 及各自预算控制。
 
-是否替换 `current` 与是否刷新历史 `best` 分开判断。常规跳跃只在刷新历史最好解时清零连续失败计数。重启和机制 C 时间片取得改进时重置搜索状态。接口见 [alg1.md §7](alg1.md#7-c-模块设计)。
+是否替换 `current` 与是否刷新历史 `best` 分开判断。常规跳跃只在刷新历史最好解时清零连续失败计数。重启时总是重置搜索状态；机制 C 时间片改进 `best` 时也重置搜索状态。接口见 [alg1.md §7](alg1.md#7-c-模块设计)。
 
 ## 5. 历史实施顺序与对照实验
 

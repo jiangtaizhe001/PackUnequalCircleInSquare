@@ -197,7 +197,7 @@ while 主搜索还有预算且 best 未接近尺度上界:
 
 默认 `useEnergyAcceptance = true`。用 $s_e=(1+\texttt{energyProbe})s_{\mathrm{cur}}$ 评估同一尺度下的能量差 $\Delta E=E(s_e;Y)-E(s_e;X)$。当 $s_Y>s_{\mathrm{cur}}+\texttt{acceptTol}$ 时接受；也允许在 `allowWorsening` 开启、$\Delta E<Th_E$ 且 $\Delta E\ne0$ 时接受。关闭 `useEnergyAcceptance` 后改用相对边长阈值，仍可通过 `allowWorsening` 接受有限恶化。阈值更新分别见 [机制 C §3.2](alg1-paper-mechanisms.md#32-主循环的探针版接受2026-12-14) 和 [alg1-opt.md §2](alg1-opt.md#2-台球压密与动态阈值)。
 
-常规跳跃的 `failures` 记录连续未刷新历史最好解的次数。候选即使被接受为 `current`，只要没有改善 `best`，本轮仍计入失败。`gapIdle` 只累计其中结构移动成功的轮次。另在重启和机制 C 时间片取得改进时重置搜索状态。停止尺度为 $s_{\max}(1-\texttt{boundTol})$。
+常规跳跃的 `failures` 记录连续未刷新历史最好解的次数。候选即使被接受为 `current`，只要没有改善 `best`，本轮仍计入失败。`gapIdle` 只累计其中结构移动成功的轮次。由于 `gapIdle` 只在 `failures` 递增的轮次中递增且两者总是一起重置，默认 `restartLimit = gapRestartLimit = 30` 时它不会先达到门槛，`gapRestartLimit` 实际等同禁用。另在重启和机制 C 时间片取得改进时重置搜索状态。停止尺度为 $s_{\max}(1-\texttt{boundTol})$。
 
 ### 固定尺度能量搜索和收尾预算
 
@@ -217,7 +217,7 @@ while 主搜索还有预算且 best 未接近尺度上界:
 | 位移幅度 $\alpha$ | 从 0.2 起，每次失败增加 0.02，上限 0.6；全局扰动再乘 0.6 |
 | 初始增长速率 | $g=0.05s_{\mathrm{start}}$，初始速度模长为 1 |
 | 模拟段预算 | 混合段模拟时间 2，增长段模拟时间 8；每段上限 $40N$ 次碰撞，至多 24 个增长段 |
-| 压密停滞与重启门槛 | 连续 3 段无改进时结束压密；`restartLimit` 和 `gapRestartLimit` 均为 30 |
+| 压密停滞与重启门槛 | 连续 3 段无改进时结束压密；`restartLimit` 和 `gapRestartLimit` 均为 30（`gapIdle ≤ failures`，后者实际不会先触发） |
 
 - 用静止圆随半径增长而相碰、$g=0$ 的迎面碰撞、增长圆撞墙、同时碰到两条墙等例子核对事件时间与碰撞后的间隙变化率。
 - 用单圆和双圆检查尺寸换算。双圆半径设为 $r_1,r_2$，分别放在相对角时可达到精确边长 $\max\{2\max_i r_i,(1+1/\sqrt{2})(r_1+r_2)\}$。这来自圆心最大间距 $\sqrt{2}(L-r_1-r_2)$。
