@@ -66,8 +66,10 @@ level  instance  runs  feasible  found  known  gap  score   ms
 1. **得分公式**：ReadMe 写作 $f=1-e^{-t r}$，但该式在 $r=0$（与最优持平）时得 0 分，与直觉相反，
    疑为笔误。脚本默认采用常用形式 $f=e^{-t r}$（持平得 1 分，越差越接近 0），
    如需严格按字面公式输出可用 `--score-mode readme`。
-2. **`--jobs > 1`**：多个进程同时以追加方式写同一个 `run.log`，Windows 下写入不保证原子性，
-   可能丢行（表现为某次运行查不到记录）。默认顺序执行即为规避该问题。
+2. **`--jobs > 1`**：多个进程会同时追加同一个 `run.log`。`PackUnequalCircleInSquare` 的 Tester 已用跨进程文件锁
+   （Windows `LockFileEx`，POSIX `flock`）把整行格式化、定位到文件尾和写入串行化，因此该问题可以安全地
+   使用 `--jobs > 1`。其他问题的通用 Tester 若未做同类保护，仍建议 `--jobs 1`，或让每个分片使用独立的
+   可执行文件与日志（`run_fulltest.py --jobs` 采用后者）。
 
 ## 扩展到其他问题
 
