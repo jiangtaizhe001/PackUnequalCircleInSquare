@@ -27,7 +27,7 @@
 | **B** | 两阶段局部优化（粗 1e-2 全对 → 细 1e-13 邻接表） | 论文2 §3.2 | 大 n 的精修成本 | **已实现（2026-12-15，固定尺度能量 L-BFGS）** | 大 n 的局部优化从全圆对降为邻接表 | 0.5 天 | 独立能量梯度 |
 | **C** | 能量口径阈值接受（`ΔE < ThE`，自适应） | 论文1 §4.4 算法4；论文2 §3.4 | 等级 1 跨盆地 | **已实现（2026-12-14/15，探针版 + 完整版 + 主循环时间片）** | 主循环接受 + 时间片/尾段固定尺度能量搜索 | 1 天 | 独立能量函数/梯度 |
 | **D** | SRP 序贯随机扰动（小扰动 + 短程梯度） | 论文1 §4.3.2 算法3 | 等级 1 跳出浅盆地 | **已实现（2026-12-15）** | 在完整 C 阈值搜索中与 URP 自适应切换 | 1 天 | 独立能量梯度 |
-| **E** | 接触图/空隙 + 跳移/交换/循环移位 | 论文3 §c、§e、§g | 等级 1 拓扑 | **已实现（2026-12-14；V2 筛选未实现）** | 等级 1 命中 1/30 → 2/30（同种子） | 3–5 天 | 无 |
+| **E** | 接触图/空隙 + 跳移/交换/循环移位 | 论文3 §c、§e、§g | 等级 1 拓扑 | **已实现（2026-12-14；2026-12-17 补上 V2、χ、分类批量跳移与双跳）** | 等级 1 命中 1/30 → 2/30（单跳版本同种子）；P0 版本另行记录 | 3–5 天 | 无 |
 
 依赖一栏很重要：C 现在有两部分。主循环使用"可行解 + 探针尺度"的探针版；主循环结束后预留一小段时间运行
 完整版（固定容器尺度、允许 $E>0$ 中间解、独立 L-BFGS 局部优化）；主循环出现停滞时还会以时间片方式运行完整版。
@@ -306,40 +306,49 @@ $\Delta<-\texttt{acceptTol}$ 时接受，或满足
 探针版仍只把通过 `verify` 的可行布局作为候选，因此不改变现有报告安全门；
 它改变的是"什么样的可行候选可以成为下一次跳跃的起点"。
 
-### 3.3 完整版：固定尺度能量阈值搜索（2026-12-14，2026-12-15 增强）
+### 3.3 完整版：外层多起点 + 固定尺度能量阈值搜索（2026-12-14，2026-12-17 改为 P0 实现）
 
-完整版在 `basin::fullEnergySearch`（[cpp:2106](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2106)）中实现。
+完整版在 `basin::fullEnergySearch`（[cpp:2521](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2521)）中实现。
 它不再要求中间布局可行，流程如下：
 
-1. 以当前最好可行解的尺度为基准，令目标尺度
-   $s_T=\min\{s_{\max},s_{\text{best}}(1+\texttt{energyTargetStep})\}$，再固定 $s_T$。
-   $s_{\max}$ 是由最大圆和总面积给出的尺度上界。
-2. 每次调用的首次目标尝试，以及更新 `best` 后的首次尝试，从 `best` 的圆心出发。连续失败后的下一次尝试
-   以 `energyRandomStartProb`（默认 0.5）的概率使用随机圆心。随机圆心按各圆的墙内区间采样，允许圆对重叠。
+1. 固定目标尺度直接取当前最好可行解的尺度 $s_T=\texttt{best.s}$。阈值搜索只在这一当前最好容器中
+   重新采样接触拓扑；容器收紧交给搜索后的调整步骤，不再用 `energyTargetStep*` 递增试探。
+2. 每次调用的首个外层试探先从 `best.p` 暖启动；若未产生经复核的改进，后续外层试探以
+   `energyRandomStartProb`（P0 起默认 1.0）使用独立随机圆心。随机圆心按各圆的墙内区间均匀采样，允许圆对重叠。
    固定 $s_T$ 下用独立的 L-BFGS
-   (`energy::minimizeOverlap`，[cpp:435](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L435))
+   (`energy::minimizeOverlap`，[cpp:443](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L443))
    最小化重叠能量，得到当前能量 $E$。单阶段路径使用 $10^{-13}s_T$ 的梯度容差。
 3. 内层用 URP 或 SRP 扰动当前圆心，再局部最小化得到 $Y$。URP 的坐标幅度为 `energyPerturb * s_T`。
    按 $\Delta E<Th_E$ 且 $\Delta E\ne0$ 的规则接受，用接受与拒绝计数调节
    `energyTheta`。这里允许 $E(Y)>0$ 的状态成为当前解。
 4. $E\le\texttt{energyFeasibleTol}\cdot s_T^2$ 只用于提前结束内层搜索，不再作为唯一成功条件。
-   目标尝试结束且仍有时间时，对 `bestPos` 计算 `capScale`；若 `capScale > best.s`，就用浅精修
-   恢复可行尺度。精修后仍严格改善且通过 `verify` 时更新并上报 `best`，因此 $E>0$ 的中间布局也可能提供可行改进。
-5. 严格改善时增大目标步长，失败时缩小实际尝试的步长；下一目标等于刚失败的目标时结束该次搜索。
-6. 外层目标步长默认从 1% 起步，范围 $[0.02\%,2\%]$，成功时 ×1.5、失败时 ×0.5。
+   一次固定尺度搜索结束后，对 `result.p` 计算 `capScale`；若搜索达到内层可行阈值
+   `result.feasible` 或 `capScale > best.s`，在总预算仍有剩余时立即调用深精修
+   `fit::exactPolish(...deep=true)` 做容器调整（SUMT + 接触方程；$n>40$ 时按该函数的规模门限
+   只保留紧致计价）。调整后仍严格改善且通过 `verify` 才更新并上报 `best`，所以 $E>0$ 的中间布局
+   也可能提供可行改进。若本轮刚好在时间用尽时返回，仍先做廉价的 `capScale` 计价、`verify` 与
+   上报，不丢弃最后状态。
+5. 调整成功就重置外层，下一轮从新 `best` 暖启动；调整失败就切换 URP/SRP，再取一个新的独立随机起点。
+   内层搜索的每轮仍受 `restMilliSec()>0` 硬限制；对 $n\ge32$，每次外层试验的搜索默认最多用本次
+   C 时间片基数的 25%（`energyTrialBudgetFraction`，下限 `energyTrialMinMs=40` ms），给独立随机
+   起点留出多次机会；$n<32$ 不设单次上限。
+6. 固定尺度 DTS 预算按 $n$ 自适应：$n\le8$ 保持 `energyInnerIter=40`、`energyInnerNoImprove=20`；
+   $n=9..32$ 线性增至 `energyInnerIterMax=1000`、`energyInnerNoImproveMax=400`；
+   剩余预算短于 `energyAdaptiveMinTimeMs=200` 的时间片也沿用 40/20。
 
 实现边界：
 
 - 初始压密后，`useFullEnergySearch` 开启且剩余搜索时间超过 1000 ms 时，从扣除深精修余量后的预算
-  中预留 **5%**（`energySearchFraction = 0.05`）给完整版尾段。主循环时间片的累计上限为同一预算基数的
+  中预留尾段：$n\le8$ 为 `energySearchFraction = 0.05`（**5%**），$n\ge9$ 取
+  `energyLargeSearchFraction = 0.25`（**25%**）。主循环时间片的累计上限为同一预算基数的
   **10%**（`energyBurstBudgetFraction = 0.10`）。
 - 主循环连续失败达到 `energyBurstEveryFailures`（默认 10）的倍数时触发一次 C 时间片，
   单次最多 `energyBurstMs = 80` ms，并从累计的 burst 预算中扣除；如果时间片改进了 `best`，
   就把 `current` 同步到新的最好解，并重置失败与空隙计数、接受和拒绝计数、算子和阈值。
-- 时间片受 `mainTimeLeft` 限制，因此不会吃掉 5% 的尾段保留；尾段的 SRP 与 L-BFGS 仍有独立截止时间。
-- 完整版只使用 `namespace energy` 的能量、解析梯度和 L-BFGS。它**没有**调用 A 的
-  `fit::buildPenalty` / `fit::minimizeAugmented`；只在 `capScale` 提取出更好圆心布局后，使用现有的浅精修做可行化收尾。
-  两套公式仍然保持独立。
+- 时间片受 `mainTimeLeft` 限制，因此不会吃掉尾段保留（$n\le8$ 为 5%，$n\ge9$ 为 25%）；尾段的 SRP 与 L-BFGS 仍有独立截止时间。
+- 固定尺度部分只使用 `namespace energy` 的能量、解析梯度和 L-BFGS。容器调整是另一阶段：
+  外层循环在搜索得到近可行/更好候选后调用 A 的 `fit::exactPolish(...deep=true)`；其 SUMT 子问题使用
+  `fit::minimizeAugmented` 和 `capScale`/接触方程收尾。两套能量公式和罚函数仍保持独立，不互相调用。
 - 报告安全门不变：完整版允许不可行中间解，但只有 `verify` 通过的可行布局才会被上报。
 - 参数起点按论文：$ThE_0=10^{-4}$、$\mu=0.75$（论文2；论文1 为 0.6）、$\rho=0.5$，按 $\texttt{energyTheta}\cdot s_T^2$ 换算实际接受阈值。
 
@@ -357,12 +366,12 @@ $\Delta<-\texttt{acceptTol}$ 时接受，或满足
 
 - 完整版允许不可行中间解，但 `verify` 仍是唯一的报告安全门；任何优化路径都不得绕过它。
 - 能量阈值与半径、容器尺度耦合，跨 $n$ 复用同一常数会失真，需要按 $s_T^2$ 归一化；
-- 完整版依赖随机扰动幅度、目标尺度和 L-BFGS 收敛质量；这些参数是按当前单位正方形模型标定的，
+- 完整版依赖随机扰动幅度、固定尺度和 L-BFGS 收敛质量；这些参数是按当前单位正方形模型标定的，
   换成论文的单位圆尺度不能直接照抄；
 - 独立能量函数和梯度都是 $O(n^2)$ 的；每个内层候选都要做一次局部优化，大 $n$ 时应按预算限流；
-- 尾段 5% 加主循环 10% 的时间片预算是主搜索与完整版之间的直接权衡：比例过大可能挤掉主循环的晚期改进，
+- 尾段 5%/25% 加主循环 10% 的时间片预算是主搜索与完整版之间的直接权衡：比例过大可能挤掉主循环的晚期改进，
   这些默认比例应按实例规模和时间上限重新标定；
-- `capScale` 闸门提取的是"圆心布局可行"而非"目标尺度下零能量"，所以必须经过真正的浅精修和
+- `capScale` 闸门提取的是"圆心布局可行"而非"目标尺度下零能量"，所以必须经过真正的深调整和
   `verify` 才能上报；不能把内层 $E>0$ 的状态直接当作解；
 - 随机重启会让部分目标尝试从高能量随机装填开始，若预算太小可能来不及局部收敛，因此它只适合在
   C 的时间片和尾段中使用。
@@ -485,8 +494,8 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 | 接触图 | 间隙 $\omega \le \texttt{contactTol}$（默认 $10^{-6}$）视为接触；当前只用圆–圆接触边构造半边图，墙面不单独建节点 | 墙面组合在下面两类空隙中另行枚举 |
 | 空隙枚举 | 用半边遍历枚举圆接触图的有界面，在每个面边界上求三圆外切；另枚举两圆一墙（要求两圆存在接触边且都贴墙）和一圆两墙 | 内部面的边界可以有四个或更多圆 |
 | 解析求解 | 三圆相切用线性消元后解一元二次方程并回代验根（当前实现未使用 Soddy/Descartes 带符号曲率） | 数值残差容差 `ResidualTol = 1e-7` |
-| 候选筛选 | `findVoids` 生成全部相切候选（$V_1$），经全部圆/墙碰撞检查、去重后按半径降序排序；**当前未实现** $V_2$ 贪心互不重叠筛选，`jumpIntoVoid` 直接遍历排序后的候选 | 与代码一致；$V_2$ 见 alg1-large-n.md §2.3 的缺口 |
-| 跳移 | 当前只实现"全部→全部"：源圆按接触数降序、半径升序取候选，目的 void 按半径降序取最大可容纳 | 源/目的分类尚未实现（见 alg1-large-n.md §2.3） |
+| 候选筛选 | `findVoids` 生成全部相切候选（$V_1$）；`selectNonOverlappingVoids` 按半径降序贪心筛出互不重叠的 $V_2$，仅批量目的地使用 $V_2$，$\chi$ 仍用 $V_1$ | 2026-12-17 已实现 |
+| 跳移 | `applyBatchJump` 按目的列表选最大可容纳 void（$\lambda=1$，可配置）；源类别 A/B/F/I/R、目的 A/B/I；整批匹配并消耗目的；`voidSlackOrderProb` 控制由 $\chi$ 降序还是半径降序选源 | 2026-12-17 已实现；类别和 $\chi$ 的落地口径见 [alg1-large-n.md §5.3](alg1-large-n.md#53-松散度v2分类批量跳移与双跳) |
 | 交换 | 只在**半径相近且当前接触**的对上尝试（论文说半径差太大通常无益），交换后立即 `compact` | 每次交换要压密，成本高，需限次 |
 | 循环移位 | 沿接触链（每个圆取下一个接触邻居）轮转位置，长度 3–5（`chainLimit = 5`），之后 `compact` | 论文未给完整调度，需自己定协议 |
 
@@ -496,7 +505,12 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 `cyclicShift` 三个算子接到 `basin::hop` 的 gap 分支（先空隙跳移，失败再交换，再循环移位，最后回退
 `geom::jumpToGap`；全部无效才退回 `randomPerturb`）。开关 `Params::useVoidMoves` 可一键关闭。
 
-**实测发现（重要）**：在压密后的布局上，三圆相切产生的空隙半径**普遍小于最小圆半径**
+2026-12-17 的 P0 修改把 `jumpIntoVoid` 的「接触数降序取几个圆、逐圆试 void」换成了
+«V1/V2 + 松散度 + 分类批量 + 双跳»：先用 $V_2$ 做未占用目的地集合，按源/目的类别在 $V_2$ 中一次性配对，
+每批移动后由 `capScale` 定价；双次协议在第一跳后重建接触图和 $V_1/V_2$ 再做第二跳。旧的逐圆启发式已移除。
+操作口径和参数见 [alg1-large-n.md §5.3](alg1-large-n.md#53-松散度v2分类批量跳移与双跳)。
+
+**实测发现（重要，以下为单跳旧版本记录）**：在压密后的布局上，三圆相切产生的空隙半径**普遍小于最小圆半径**
 （n8s：最大空隙 0.067 vs 最小圆所需 0.071），因此在当前尺度下 `jumpIntoVoid` **0/1000 次成功**。
 `jumpIntoVoid` 按两级尺度尝试，先用缩小后的尺度 $s_0$，再试 $s_0(1-\texttt{voidShrinkTol})$，其中 `voidShrinkTol` 默认 0.15。
 第二级放行后靠压密恢复尺度。加入后空隙跳移约 20% 成功，交换约 85%，循环移位只在两者都失败时触发。
@@ -522,11 +536,11 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 
 | 机制 | 论文组件 | 我们的对应物 | 缺口 |
 | --- | --- | --- | --- |
-| A | `Local_Optimization`（L-BFGS，1e-13）+ 算法 5 | `fit::minimizeAugmented` [cpp:1399](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1399)；`fit::exactPolish` [cpp:1613](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1613) | 已实现；线性代数仍为稠密 LM |
-| B | `TPLocalOptimization` 两阶段 | `energy::minimizeOverlapTwoStage` [cpp:564](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L564)；`basin::fullEnergySearch` 的 `localMinimize` [cpp:2123](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2123) | 已实现；触发于 $n\ge32$，作用于固定尺度能量局部优化 |
-| C | 算法 4 阈值接受 | `energy::overlapEnergy` [cpp:421](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L421)；`energy::minimizeOverlap` [cpp:435](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L435)；`basin::fullEnergySearch` [cpp:2106](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2106)；主循环接受分支 [cpp:2325](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2325)；主循环 C 时间片 [cpp:2381-2392](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2381-L2392) | 探针版 + 完整版 + 主循环时间片均已实现 |
-| D | 算法 3 SRP | `energy::sequentialRandomPerturb` [cpp:599](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L599)；`basin::fullEnergySearch` 中 URP/SRP 自适应切换 [cpp:2162-2228](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2162-L2228) | 已实现；SRP 在完整 C 的尾段/时间片中启用 |
-| E | 空隙 + 跳移/交换/移位 | `geom::jumpToGap` [cpp:208](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L208)；`moves::jumpIntoVoid` / `swapCircles` / `cyclicShift` [cpp:931](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L931) | 已实现（2026-12-14）；主循环 gap 分支使用；V2 筛选未实现 |
+| A | `Local_Optimization`（L-BFGS，1e-13）+ 算法 5 | `fit::minimizeAugmented` [cpp:1694](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1694)；`fit::exactPolish` [cpp:1908](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1908) | 已实现；线性代数仍为稠密 LM |
+| B | `TPLocalOptimization` 两阶段 | `energy::minimizeOverlapTwoStage` [cpp:572](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L572)；`basin::thresholdSearchAtScale` 的 `localMinimize` [cpp:2442](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2442) | 已实现；触发于 $n\ge32$，作用于固定尺度能量局部优化 |
+| C | 算法 4 阈值接受 | `energy::overlapEnergy` [cpp:429](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L429)；`energy::minimizeOverlap` [cpp:443](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L443)；`basin::fullEnergySearch` [cpp:2521](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2521)；主循环接受分支 [cpp:2706](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2706)；主循环 C 时间片 [cpp:2766](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2766) | 探针版 + 完整版 + 主循环时间片均已实现 |
+| D | 算法 3 SRP | `energy::sequentialRandomPerturb` [cpp:607](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L607)；`basin::thresholdSearchAtScale` 的 URP/SRP 选择 [cpp:2474-2501](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2474-L2501) | 已实现；SRP 在完整 C 的尾段/时间片中启用 |
+| E | 空隙 + 跳移/交换/移位 | `geom::jumpToGap`；`moves::selectNonOverlappingVoids` / `computeSlackness` / `applyBatchJump` / `jumpIntoVoid` / `swapCircles` / `cyclicShift` | 已实现（2026-12-14；2026-12-17 补 V2、χ、分类、批量、双跳）；主循环 gap 分支使用 |
 
 ---
 

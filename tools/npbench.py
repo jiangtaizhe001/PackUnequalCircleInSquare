@@ -189,13 +189,46 @@ def rel(path: Path, root: Path) -> str:
 def run_cmd(cmd: Sequence[str], cwd: Path, log_path: Path, quiet: bool) -> int:
     proc = subprocess.run(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     out = proc.stdout or ""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep only the latest invocation.  Appending here used to leave errors from
+    # previously fixed source revisions in build.log forever (and a successful
+    # compiler run without warnings wrote nothing at all).
+    with log_path.open("w", encoding="utf-8") as f:
+        f.write(" ".join(cmd) + "\n")
+        if out:
+            f.write(out)
+            if not out.endswith("\n"):
+                f.write("\n")
     if out.strip():
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as f:
-            f.write(" ".join(cmd) + "\n" + out + "\n")
         if not quiet:
             print(out.rstrip())
     return proc.returncode
+
+
+def compiler_compat_flags(compiler: str, std: str, cwd: Path, flags: Sequence[str]) -> List[str]:
+    """Return a local workaround only when this compiler's own <cmath> cannot compile.
+
+    Some MinGW GCC 13.2 packages have libstdc++ headers that call
+    __builtin_nexttowardl, while their cc1plus does not provide that builtin.
+    Even a minimal `#include <cmath>` then fails through no fault of the solver.
+    Probe once and map the missing builtin to the available generic builtin; do
+    nothing on healthy toolchains or when the caller already passed the macro.
+    """
+    macro = "-D__builtin_nexttowardl=__builtin_nexttoward"
+    if any(item == macro or item.startswith(macro + "=") for item in flags):
+        return []
+    probe = "#include <cmath>\nint main() { return 0; }\n"
+    base = [compiler, f"-std={std}", "-x", "c++", "-fsyntax-only", "-"]
+    try:
+        healthy = subprocess.run(base, cwd=str(cwd), input=probe, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, text=True)
+        if healthy.returncode == 0:
+            return []
+        with_flag = subprocess.run(base + [macro], cwd=str(cwd), input=probe,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        return [macro] if with_flag.returncode == 0 else []
+    except OSError:
+        return []
 
 
 # --------------------------------------------------------------------------- build
@@ -230,7 +263,12 @@ def do_build(problem_dir: Path, cfg: ProblemConfig, root: Path, *, exe: Optional
             (problem_dir / "Submission" / exe_name).mkdir(parents=True, exist_ok=True)
             return out_exe
 
-    cmd = [compiler, f"-std={std or cfg.std}", "-O2", "-pipe", *cfg.flags, *flags]
+    chosen_std = std or cfg.std
+    requested_flags = [*cfg.flags, *flags]
+    compat_flags = compiler_compat_flags(compiler, chosen_std, problem_dir, requested_flags)
+    if compat_flags and not quiet:
+        print("[build] 检测到本机编译器 <cmath> 缺少 __builtin_nexttowardl，已自动加入兼容宏")
+    cmd = [compiler, f"-std={chosen_std}", "-O2", "-pipe", *requested_flags, *compat_flags]
     cmd += [f"-I{d}" for d in include_dirs]
     cmd += [str(p) for p in sources]
     cmd += ["-o", str(out_exe)]

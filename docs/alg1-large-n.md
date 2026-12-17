@@ -3,6 +3,7 @@
 本文记录从 `paper/` 三篇论文中整理出的、面向大规模实例（尤其是 $n\ge9$ 和 $n\ge32$）的增量优化机制。
 A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md)；
 本文不重复其伪代码，只说明"大 $n$ 时还缺什么、下一步按什么顺序补"。
+2026-12-17 已完成三个 P0 机制；§1–§4 保留调研时的缺口分析与优先级，实际落地口径和参数见 §5。
 
 ## 0. 背景与时间尺度
 
@@ -22,9 +23,9 @@ A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1
 
 | 优先级 | 机制 | 论文出处 | 解决的问题 | 当前代码的缺口 |
 | --- | --- | --- | --- | --- |
-| P0 | 外层多起点 + 每次阈值搜索后容器调整 | 论文1 §4.1 算法1；论文2 §3.1 算法1 | 大 $n$ 需要多次独立采样不同拓扑 | 主循环包含重启，完整版 C 可用随机圆心起步。C 的改进候选经浅精修后才上报，逐起点的独立容器调整是后续方案 |
-| P0 | 固定尺度 DTS 的迭代预算 | 论文2 §3.4（`MaxIter=1000`）；论文1 §4.4（连续 400 轮无改进） | 当前每个目标尺度搜索过早停止 | `energyInnerIter=40`、`energyInnerNoImprove=20`，对大 $n$ 明显偏小 |
-| P0 | 松散度 $\chi$ 与分类/批量跳移 | 论文3 §d、§e | 跳移选错对象、每次只移动一个圆，难以改变大 $n$ 的接触图 | `jumpIntoVoid` 主要按接触数/半径选前几个圆；没有 $\chi_i$、$V_2$、源/目的类别和批量跳移 |
+| P0 | 外层多起点 + 每次阈值搜索后容器调整 | 论文1 §4.1 算法1；论文2 §3.1 算法1 | 大 $n$ 需要多次独立采样不同拓扑 | **已实现**：完整版 C 的外层循环改为「随机圆心 → 固定尺度 DTS → 深 SUMT/接触调整 → 复核上报」，$n\ge9$ 的尾段预算提高到 25%；见 §5.1 |
+| P0 | 固定尺度 DTS 的迭代预算 | 论文2 §3.4（`MaxIter=1000`）；论文1 §4.4（连续 400 轮无改进） | 当前每个目标尺度搜索过早停止 | **已实现**：$n$ 从 9 到 32 时，迭代上限由 40 线性增至 1000，无改进上限由 20 增至 400；$n\le8$、短时间片保持 40/20；见 §5.2 |
+| P0 | 松散度 $\chi$ 与分类/批量跳移 | 论文3 §d、§e | 跳移选错对象、每次只移动一个圆，难以改变大 $n$ 的接触图 | **已实现**：$V_1$ 保留完整候选，$V_2$ 按半径降序贪心筛互不重叠；加入 $\chi_i$、A/B/F/I/R 源类别、A/B/I 目的类别、$\lambda$ 与整批配对、双次协议；见 §5.3 |
 | P1 | L-BFGS 化的 SUMT 容器调整 + 邻接表 | 论文1 §4.5 算法5；论文2 §3.5 算法4、§3.2 | 大 $n$ 下稠密 LM/QR 的 $O(n^3)$ 成本过高 | A 的 `fit::minimizeAugmented` 仍是稠密 LM，`exactMaxCircles=40`；B 的两阶段 L-BFGS 只用于固定尺度 C |
 | P1 | 自适应接触阈值 | 论文3 §b | 固定小阈值可能让接触图断开，漏掉可用 void | `findVoids` 使用固定 `contactTol=1e-6`；没有按 $|V_1|\approx2N$ 调节阈值 |
 | P2 | RSA/随机装填初始化 | 论文2 §3.3；论文3 §f | 大 $n$ 需要多样性更高的起点 | 主起点是单行布局；随机重启已用 `restartLayout` 按半径降序随机采样（RSA 式，放置失败降低尺度，兜底行布局），但缺少独立的多起点 RSA/随机装填候选 |
@@ -47,15 +48,16 @@ else:
     切换 URP/SRP
 ```
 
-论文的外层循环在固定容器中采样拓扑，找到可行解后立即用 SUMT 收紧容器。当前完整版 C
-在 `capScale` 超过历史最好尺度时先执行浅精修，再复核和上报。若改进来自主循环时间片，
-同时将 `current` 同步为新最好解并重置搜索状态。SUMT 深精修在主循环和 C 尾段结束后按预算执行一次。
-对 $n\ge9$，后续可比较每次成功后追加 SUMT 与独立的「随机装填 → 固定尺度搜索 → 容器调整」外层循环。
+论文的外层循环在固定容器中采样拓扑，找到可行解后立即用 SUMT 收紧容器。**P0 前**的完整版 C
+在 `capScale` 超过历史最好尺度时先执行浅精修，再复核和上报；若改进来自主循环时间片，
+同时将 `current` 同步为新最好解并重置搜索状态。SUMT 深精修只在主循环和 C 尾段结束后按预算执行一次。
+对 $n\ge9$，当时提出的下一步是「随机装填 → 固定尺度搜索 → 容器调整」外层多起点；
+2026-12-17 已按 §5.1 实现（首轮暖启动后使用独立随机圆心，每次成功即深调整）。
 
 ### 2.2 固定尺度 DTS 的迭代预算
 
 论文2 的 `DynamicThresholdSearch` 默认 `MaxIter=1000`；论文1 的 `ThresholdSearch`
-允许连续 400 轮没有改善。当前完整版 C 的每个目标尺度尝试只有：
+允许连续 400 轮没有改善。**P0 前**完整版 C 的每个目标尺度尝试只有：
 
 - `energyInnerIter=40`；
 - 连续 `energyInnerNoImprove=20` 就退出内层。
@@ -63,6 +65,7 @@ else:
 对 $n\ge9$，局部极小值数量和每个样本的局部优化成本都增加，固定的 40/20 会在真正
 跨过能垒之前结束。建议按 $n$ 和时间动态提高预算，而不是全局照抄 1000：
 例如在小 $n$ 保持当前值，在大 $n$ 增大 `energyInnerNoImprove` 并让总时间预算限制上限。
+这一建议已按 §5.2 实现（$n=9..32$ 线性插值，$n\le8$ 与短时间片保持 40/20）。
 
 ### 2.3 松散度 $\chi$、$V_2$ 与分类/批量跳移
 
@@ -140,3 +143,119 @@ $$\phi=\pi s^2\sum_i a_i^2.$$
 - 论文1：Lai, Hao, Xiao, Glover. *Perturbation-Based Thresholding Search for Packing Equal Circles and Spheres.* INFORMS JoC 35(4), 2023. 见 [论文 1 中文转写](../paper/1_中文转写.md) §4.1（算法1）、§4.2（L-BFGS）、§4.4（阈值搜索）、§4.5（算法5）、表3。
 - 论文2：Lai, Hao, Yue, Lü, Fu. *Iterated Dynamic Thresholding Search for Packing Equal Circles into a Circular Container.* EJOR 299(1), 2022. 见 [论文 2 中文转写](../paper/2_中文转写.md) §3.2（两阶段局部优化）、§3.3（初始化）、§3.4（动态阈值搜索）、§3.5（容器调整）、§4.1（参数与时间上限）。
 - 论文3：Specht. *A precise algorithm to detect voids in polydisperse circle packings.* Proc. R. Soc. A 471:20150421, 2015. 见 [论文 3 中文转写](../paper/3_中文转写.md) §b（接触图与阈值）、§d（松散度）、§e（跳移策略）、§f（RSA 与膨胀）、§g（交换/循环移位）。
+
+## 5. P0 落地（2026-12-17）
+
+三个 P0 均已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。上面的 §1–§4 保留调研时的缺口和优先级，本节记录实际口径；P1/P2 项目没有改动。
+
+### 5.1 外层多起点与每次成功后的容器调整
+
+`basin::fullEnergySearch` 改成外层多起点循环，固定尺度子问题抽成 `thresholdSearchAtScale`：
+
+1. 每轮固定 $s_T=\texttt{best.s}$，不再自行加 `energyTargetStep`。搜索只在当前最好容器里寻找
+   无重叠的圆心配置（允许内层中间 $E>0$）。
+2. 调用级第一轮从 `best.p` 暖启动；一轮未改进后，默认 `energyRandomStartProb=1.0` 使后续轮使用
+   独立均匀随机圆心。随机圆心的活动范围是 $[a_i s_T,1-a_i s_T]$，允许初始圆对重叠。
+   对 $n\ge32$（`energyTrialBudgetMinCircles`），每次外层尝试的 DTS 只获本次 C 时间片基数的
+   25%（`energyTrialBudgetFraction`，下限 `energyTrialMinMs=40` ms），用完试验预算即结束内层并
+   进入该候选的计价/调整，随后还能采样下一起点；不会让一个 1000/400 轮的内层耗尽整个时间片。
+   $n<32$ 不设这个单次上限（实测在 $n=9..10$ 过早截断 DTS 会损失精度）。
+3. 固定尺度搜索得到近可行结果或 `capScale > best.s` 时，立即调用
+   `fit::exactPolish(candidate, ..., deep=true)` 做容器调整：残差接触段、SUMT 罚序列、定尺度接触
+   方程和最终紧致计价（详见 [alg1-exact-polish.md §3](alg1-exact-polish.md#3-两种调用模式)）。
+   只有调整后的 `candidate.s > best.s` 且 `verify` 通过才替换 `best` 并上报；否则视为失败。
+   如果内层刚好在时间用尽时返回，仍先用 $O(n^2)$ 的 `capScale` 完成该状态的计价、`verify` 与上报，
+   不丢弃最后一个可行/可改善状态；只有总预算还有剩余时才做完整深精修。
+4. 调整成功时下一轮回到新 `best` 暖启动；失败时切换 URP/SRP，再进入下一个独立随机起点，直到
+   时间片、主循环预算或尺度上界结束。
+5. 尾段保留给完整版 C 的比例按规模分开：$n\le8$ 仍为 `energySearchFraction=5%`；$n\ge9$ 取
+   `energyLargeSearchFraction=25%`（当前代码沿用 `energyAdaptiveMinCircles=9` 作为切换阈值）。
+   主循环内 C 时间片的 10% 累计上限不变，单次上限仍为 80 ms。
+
+这把 `capScale` 从"发现改善后做一次浅计价"升级为"每次阈值搜索成功后立即走完整容器调整"。
+$n>40$ 时 `exactPolish` 仍受既有 `exactMaxCircles=40` 门限限制，深 SUMT 不执行，只有紧致计价；
+把 SUMT 本身 L-BFGS 化仍是 §2.4 的 P1 工作。
+
+### 5.2 自适应固定尺度 DTS 预算
+
+新增 `fixedScaleBudget`。默认 $n\le8$ 使用历史上有效的 `energyInnerIter=40`、
+`energyInnerNoImprove=20`，不改变小实例预算。对 $n\in[9,32]$，令
+$f=(n-8)/24$，则
+
+$$
+\text{iterations}=\operatorname{round}(40+960f),\qquad
+\text{noImprove}=\operatorname{round}(20+380f).
+$$
+
+即 $n=9$ 约 80/36，$n=15$ 为 320/131，$n=32$ 达到论文量级的 1000/400（论文 2 的 `MaxIter` 是总迭代数；
+论文 1 的 400 是连续无改进轮数，二者分开使用）。每轮内层结束条件为
+`it >= iterations` 或连续无改进达到 `noImprove`，且每轮仍先检查 `restMilliSec()>0`。
+
+剩余预算短于 `energyAdaptiveMinTimeMs=200` ms 的时间片直接沿用 40/20，避免 80 ms 的 C burst 把
+整个预算耗在一个候选上；较长尾段才逐步提高预算，因此总时间限制仍是最终上限。
+`energyInnerIterMax`、`energyInnerNoImproveMax`、`energyAdaptiveMinCircles`、
+`energyAdaptiveFullCircles`、`energyAdaptiveMinTimeMs` 均为 `common::Params` 的可见参数，便于 A/B 对照。
+
+### 5.3 松散度、V2、分类批量跳移与双跳
+
+实现都在 `moves` 命名空间，入口仍是 `jumpIntoVoid`：
+
+- **V1 与 V2**：`findVoids` 返回的仍是完整 $V_1$（可互相重叠，按半径降序）。新增
+  `selectNonOverlappingVoids` 按半径降序贪心保留与已选 void 不重叠者，得到互不重叠的 $V_2$。
+  $V_2$ 只用于批量目的地；$\chi$ 仍基于 $V_1$，不把 $V_2$ 当作松散度测量。
+- **松散度 $\chi_i$**：`computeSlackness` 实现
+  $\chi_i=(\hat\rho_i-r_{4,i})/r_i$，负值截为 0。论文转写没有给出"周围"与参考三元组的补充材料细则，
+  这里采用可复核的操作定义：$\hat\rho_i$ 是 $V_1$ 中与圆 $i$ 的闭圆盘相交（相距不超过
+  $r_v+r_i$ 加数值邻域容差）的最大 void 半径；$r_{4,i}$ 是接触图中所有包含 $i$ 的两两相邻三角形
+  按式 (3.2) 算出的最小正内部 Soddy 半径（没有接触三角形时为 0）。这是本实现的近似口径，
+  不是对原补充材料的逐行复现。
+- **源/目的类别**：`buildContactInfo` 用当前 `.s` 和 `contactTol` 读接触图。
+  源 A=全部，B=有墙接触，I=无墙接触（内部），F=圆对接触数与墙接触数之和 $\ge3$（二维局部固定），
+  R=小于 3（欠约束/游离）。这些类别按几何/力学分别定义，不是互斥划分。目的类从 $V_2$ 中按
+  void 是否触墙（容差 `voidBoundaryTol`）分 A=全部、B=边界、I=内部，共 15 种源×目的组合。
+- **整批配对**：`applyBatchJump` 对给定源列表和目的列表各用一次。目的列表继承 $V_2$ 的半径降序；
+  每个源按半径（或启用 $\chi$ 排序时按 $\chi$ 降序）选择仍可容纳它的目的，用
+  `voidLambda` 在可容纳列表上插值：默认 1 取最大，0 取最小。选中的 void 立即从目的列表消耗；
+  `addVoid` 已保证目的 void 与所有现存圆不重叠（因而也不会是某个源的旧口袋）；整批圆心写入临时
+  布局，随后由 `capScale` 精确检验并计价。
+  $\chi$ 排序由 `voidSlackOrderProb=0.5` 概率启用：启用时"较松的源先选"；否则源按论文的半径降序。
+- **双跳协议**：`useDoubleVoidJump=true` 时以 `voidDoubleJumpProb=75%` 进入双次模式，策略从
+  IA–FA、IA–FI、AA–FA、IB–BA 中随机选一种。第一跳后在新布局上重建接触图与 $V_1/V_2$，再执行
+  第二种跳移；第二次无效时保留第一跳。若原类别为空/无可容纳目的，先在同一 $V_1/V_2$ 上回退尝试
+  其他组合；仍无可行则沿用原有两级尺度（`out.s` 与 `out.s*(1-voidShrinkTol)`）。
+
+所有批量候选最终都以真实 `capScale` 重新计价，成功时
+`out.s = min(out.s, (1-eta)*cap)`，再由 `basin::hop` 的 `compact` 压密、浅精修与
+`verify` 决定是否成为 `best`；跳移本身不直接更新 `best`。因此不合格的数值邻域或批量配对不会绕过
+几何安全门。
+
+主要新增参数（均为 `common::Params` 字段）：`energyLargeSearchFraction`、
+`energyInnerIterMax`、`energyInnerNoImproveMax`、`energyAdaptiveMinCircles`、
+`energyAdaptiveFullCircles`、`energyAdaptiveMinTimeMs`、`energyTrialBudgetFraction`、
+`energyTrialMinMs`、`energyTrialBudgetMinCircles`、`voidLambda`、`voidSlackOrderProb`、
+`voidBoundaryTol`、`useDoubleVoidJump`、`voidDoubleJumpProb`。原 `energyTargetStep*` 字段已删除。
+
+### 5.4 验证记录（单次运行，尚未做 5 次多种子验收）
+
+验证日期 2026-12-17；源码以本机 `g++ 13.2.0 -std=c++17 -O2` 编译，求解器源码在 `-Wall -Wextra`
+下无新增告警。等级 0 的四个实例（n5s/n5i/n6s/n6i，时限 10 s，seed 108749336，repeat 1）均可行，
+结果与基准吻合（8.02628334392415、6.91620282446918、9.32419936274768、7.93159778938911）。
+
+等级 1 使用基线文件默认时限（10–60 s）、`--levels 1 --repeat 1 --seed 108749336 --no-gate`，
+同一组实例分别运行改动前源码编译的 `pucs_before` 与最终 `pucs_final`；18/18 次均可行，违约为 0。
+每个实例实际使用的子种子为 1090313288。命中指 `found <= known_best + 1e-10`。
+
+| 范围 | 版本 | 命中 | 平均相对差距 | 中位相对差距 | 总分（practical） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| n7–15，18 个实例 | 改动前 | 3/18 | 0.8903% | 0.9908% | 17.8409 |
+| n7–15，18 个实例 | P0 最终 | **4/18** | **0.6689%** | **0.5336%** | **17.8804** |
+| n9–15，14 个实例 | 改动前 | 1/14 | 1.1187% | 1.1780% | 13.8445 |
+| n9–15，14 个实例 | P0 最终 | 1/14 | **0.8600%** | **0.7258%** | **13.8804** |
+
+最终命中的是 n7s、n8s、n8i、n9s；改动前命中 n7s、n8s、n9i。因此命中数总量增加，但
+$n=9..15$ 的命中数仍为 1，只是命中实例从 n9i 换成 n9s；n9i、n11s、n15s 本次单种子结果变差，
+而 n8i、n9s、n10i、n11i、n12i、n12s、n13i、n14s 等改善。平均差距下降不能推断每个实例都单调改善，
+也不足以替代 5 次重复的等级验收；后续多种子对比时应同时报告逐次命中数与平均差距。
+
+上面的单种子对照只说明「P0 全开」的整体效果，不能把收益分摊到三个机制。后续的同种子重复、逐机制消融设计（版本、40 个实例的分层面板、重复次数、指标与判定口径）见
+[alg1-p0-ablation-plan.md](alg1-p0-ablation-plan.md)。

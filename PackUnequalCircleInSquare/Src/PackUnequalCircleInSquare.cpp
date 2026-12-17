@@ -88,18 +88,22 @@ struct Params {
 	Coord energyThetaFactor = 0.75;
 	bool useFullEnergySearch = true; // mechanism C, complete fixed-container search.
 	Coord energySearchFraction = 0.05; // tail share of the time budget reserved for it.
+	Coord energyLargeSearchFraction = 0.25; // tail share for n >= energyAdaptiveMinCircles.
 	Coord energyBurstBudgetFraction = 0.10; // extra main-loop C budget, as a share of time.
 	int energyBurstEveryFailures = 10;      // trigger a C burst after this many failures.
 	long long energyBurstMs = 80;           // maximum duration of one in-loop C burst.
-	Coord energyRandomStartProb = 0.5;      // probability of a random-packing restart in C.
-	Coord energyTargetStep = 0.01;     // initial relative increase of the target scale.
-	Coord energyTargetStepMin = 0.0002;
-	Coord energyTargetStepMax = 0.02;
-	Coord energyTargetGrow = 1.5;
-	Coord energyTargetShrink = 0.5;
+	Coord energyRandomStartProb = 1.0;      // probability of an independent random start in C.
 	Coord energyPerturb = 0.8;         // perturbation amplitude, in units of the target scale.
 	int energyInnerIter = 40;          // threshold-search iterations at one fixed scale.
 	int energyInnerNoImprove = 20;     // stop the inner search after this many non-improving moves.
+	int energyInnerIterMax = 1000;     // paper 2's MaxIter; adaptively approached for large n.
+	int energyInnerNoImproveMax = 400; // paper 1's MaxIter (consecutive non-improving moves).
+	int energyAdaptiveMinCircles = 9;  // do not change the small-instance iteration budgets.
+	int energyAdaptiveFullCircles = 32; // reach the paper-sized budgets at this n.
+	long long energyAdaptiveMinTimeMs = 200; // short C bursts keep the small budget.
+	Coord energyTrialBudgetFraction = 0.25; // per-trial share of a C slice; 0 disables the cap.
+	long long energyTrialMinMs = 40; // floor of one trial so very short bursts still make progress.
+	int energyTrialBudgetMinCircles = 32; // cap one trial only for the expensive large-n range.
 	int energyLocalIter = 30;          // L-BFGS iterations per inner candidate.
 	Coord energyGradTol = 1e-13;     // gradient tolerance in units of the target scale.
 	Coord energyFeasibleTol = 1e-20;   // dimensionless E/s^2 threshold for a feasible candidate.
@@ -155,6 +159,11 @@ struct Params {
 	Coord moveLossTol = 0.15;   // a discrete move must keep capScale >= (1-loss)*current.s.
 	int chainLimit = 5;         // longest contact chain rotated by the cyclic shift.
 	Coord voidShrinkTol = 0.15; // second void search at (1 - this) * scale when no void fits.
+	Coord voidLambda = 1.0;     // 0: smallest fitting void, 1: largest fitting void (paper 3).
+	Coord voidSlackOrderProb = 0.5; // probability of prioritising loose sources by chi.
+	Coord voidBoundaryTol = 1e-6; // tolerance for a void touching the square boundary.
+	bool useDoubleVoidJump = true; // second jump after rebuilding the contact/void graph.
+	Coord voidDoubleJumpProb = 0.75; // probability of using the two-jump protocol.
 
 	Params()
 		: eta(1e-9), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
@@ -926,58 +935,345 @@ void findVoids(const common::Layout& lay, const std::vector<Coord>& a, Coord sGe
 	std::stable_sort(voids.begin(), voids.end(), [](const Void& x, const Void& y) { return x.r > y.r; });
 }
 
-// move one blocked circle into the largest void that can hold it; the void is not the circle's
-// own pocket.  The moved layout is feasible at `out.s` by construction (checked by capScale).
+// ---- Specht jump machinery: V1/V2, slackness chi, source/destination classes and batches ----
+
+enum SourceClass { SrcAll = 0, SrcBoundary, SrcFixed, SrcInterior, SrcFree, SrcClassCount };
+enum DestClass { DstAll = 0, DstBoundary, DstInterior, DstClassCount };
+
+struct JumpSpec {
+	int source;
+	int destination;
+};
+
+struct ContactInfo {
+	std::vector<int> pairContacts;
+	std::vector<int> wallContacts;
+	std::vector<std::vector<int>> adj;
+	std::vector<std::vector<unsigned char>> adjacent;
+};
+
+ContactInfo buildContactInfo(const common::Layout& lay, const std::vector<Coord>& a, Coord tol,
+	const TimeLeft& restMilliSec)
+{
+	const int n = static_cast<int>(a.size());
+	ContactInfo ci;
+	ci.pairContacts.assign(static_cast<size_t>(n), 0);
+	ci.wallContacts.assign(static_cast<size_t>(n), 0);
+	ci.adj.resize(static_cast<size_t>(n));
+	ci.adjacent.assign(static_cast<size_t>(n), std::vector<unsigned char>(static_cast<size_t>(n), 0));
+	for (int i = 0; i < n; ++i) {
+		if ((i & 15) == 0 && restMilliSec() <= 0) { return ci; }
+		for (int j = 0; j < i; ++j) {
+			if (std::hypot(lay.p[i][0] - lay.p[j][0], lay.p[i][1] - lay.p[j][1])
+				- (a[i] + a[j]) * lay.s <= tol) {
+				ci.adj[i].push_back(j);
+				ci.adj[j].push_back(i);
+				ci.adjacent[i][j] = ci.adjacent[j][i] = 1;
+				++ci.pairContacts[i];
+				++ci.pairContacts[j];
+			}
+		}
+		for (int w = 0; w < 4; ++w) {
+			if (wallGap(lay.p[i], w) - a[i] * lay.s <= tol) { ++ci.wallContacts[i]; }
+		}
+	}
+	return ci;
+}
+
+// The larger circles in V1 are kept whenever the current candidate does not overlap an already
+// selected void.  V1 itself is intentionally allowed to contain overlapping alternatives.
+std::vector<Void> selectNonOverlappingVoids(const std::vector<Void>& v1,
+	const TimeLeft& restMilliSec)
+{
+	std::vector<Void> v2;
+	v2.reserve(v1.size());
+	for (size_t k = 0; k < v1.size(); ++k) {
+		if (restMilliSec() <= 0) { break; }
+		const Void& v = v1[k];
+		bool overlapsSelected = false;
+		for (size_t q = 0; q < v2.size(); ++q) {
+			if (std::hypot(v.c[0] - v2[q].c[0], v.c[1] - v2[q].c[1]) < v.r + v2[q].r - ClearTol) {
+				overlapsSelected = true;
+				break;
+			}
+		}
+		if (!overlapsSelected) { v2.push_back(v); }
+	}
+	return v2;
+}
+
+// Internal Soddy circle of three mutually externally tangent circles (paper 3 equation 3.2).
+inline Coord soddyRadius(Coord r1, Coord r2, Coord r3) {
+	if (!(r1 > 0.0) || !(r2 > 0.0) || !(r3 > 0.0)) { return 0.0; }
+	const Coord numerator = r1 * r2 * r3;
+	const Coord denominator = r1 * r2 + r2 * r3 + r3 * r1
+		+ 2.0 * std::sqrt((r1 + r2 + r3) * numerator);
+	return (denominator > 0.0) ? (numerator / denominator) : 0.0;
+}
+
+// chi_i = (rhoHat_i - r4_i) / r_i (paper 3 equation 3.10).  The translation does not specify the
+// exact neighbourhood/triple convention.  Here rhoHat_i is the largest V1 void whose closed disk
+// meets circle i, and r4_i is the smallest positive internal Soddy radius among all contact
+// triangles containing i.  A non-positive difference is clamped to zero, as chi_i >= 0.
+std::vector<Coord> computeSlackness(const common::Layout& lay, const std::vector<Coord>& a,
+	Coord sGeo, const std::vector<Void>& v1, const ContactInfo& ci, const TimeLeft& restMilliSec)
+{
+	const int n = static_cast<int>(a.size());
+	std::vector<Coord> rhoHat(static_cast<size_t>(n), 0.0);
+	std::vector<Coord> r4(static_cast<size_t>(n), common::Inf);
+	const Coord neighborTol = 1e-6 * common::max2(1.0, sGeo);
+	for (size_t k = 0; k < v1.size(); ++k) {
+		if ((k & 31) == 0 && restMilliSec() <= 0) { break; }
+		const Void& v = v1[k];
+		for (int i = 0; i < n; ++i) {
+			if (std::hypot(v.c[0] - lay.p[i][0], v.c[1] - lay.p[i][1])
+				<= v.r + a[i] * sGeo + neighborTol) {
+				rhoHat[i] = common::max2(rhoHat[i], v.r);
+			}
+		}
+	}
+	for (int i = 0; i < n; ++i) {
+		if (restMilliSec() <= 0) { break; }
+		for (size_t jj = 0; jj < ci.adj[i].size(); ++jj) {
+			const int j = ci.adj[i][jj];
+			if (j <= i) { continue; }
+			for (size_t kk = 0; kk < ci.adj[i].size(); ++kk) {
+				const int k = ci.adj[i][kk];
+				if (k <= j || !ci.adjacent[j][k]) { continue; }
+				const Coord r = soddyRadius(a[i] * sGeo, a[j] * sGeo, a[k] * sGeo);
+				if (!(r > 0.0)) { continue; }
+				r4[i] = common::min2(r4[i], r);
+				r4[j] = common::min2(r4[j], r);
+				r4[k] = common::min2(r4[k], r);
+			}
+		}
+	}
+	std::vector<Coord> chi(static_cast<size_t>(n), 0.0);
+	for (int i = 0; i < n; ++i) {
+		const Coord reference = (r4[i] < common::Inf) ? r4[i] : 0.0;
+		const Coord denominator = a[i] * sGeo;
+		chi[i] = (denominator > 0.0)
+			? common::max2(0.0, rhoHat[i] - reference) / denominator : 0.0;
+	}
+	return chi;
+}
+
+inline bool voidTouchesBoundary(const Void& v, Coord tol) {
+	return common::min2(common::min2(wallGap(v.c, 0), wallGap(v.c, 1)),
+		common::min2(wallGap(v.c, 2), wallGap(v.c, 3))) <= v.r + tol;
+}
+
+struct JumpField {
+	std::vector<Void> v1;
+	std::vector<Void> v2;
+	std::vector<Coord> chi;
+	std::vector<std::vector<int>> sources; // indexed by SourceClass.
+	std::vector<std::vector<int>> destinations; // indexed by DestClass, values index V2.
+};
+
+bool buildJumpField(const common::Layout& base, const std::vector<Coord>& a, Coord sGeo,
+	const common::Params& pr, const TimeLeft& restMilliSec, JumpField& field)
+{
+	const int n = static_cast<int>(a.size());
+	field.v1.clear();
+	field.v2.clear();
+	field.chi.clear();
+	field.sources.assign(SrcClassCount, std::vector<int>());
+	field.destinations.assign(DstClassCount, std::vector<int>());
+	findVoids(base, a, sGeo, pr.contactTol, field.v1, restMilliSec);
+	if (field.v1.empty() || restMilliSec() <= 0) { return false; }
+	field.v2 = selectNonOverlappingVoids(field.v1, restMilliSec);
+	if (field.v2.empty() || restMilliSec() <= 0) { return false; }
+	const ContactInfo ci = buildContactInfo(base, a, pr.contactTol, restMilliSec);
+	if (restMilliSec() <= 0) { return false; }
+	field.chi = computeSlackness(base, a, sGeo, field.v1, ci, restMilliSec);
+	if (restMilliSec() <= 0) { return false; }
+	for (int i = 0; i < n; ++i) {
+		field.sources[SrcAll].push_back(i);
+		const bool boundary = ci.wallContacts[i] > 0;
+		if (boundary) { field.sources[SrcBoundary].push_back(i); }
+		else { field.sources[SrcInterior].push_back(i); }
+		// In two dimensions a circle with at least three contacts is treated as locally fixed;
+		// fewer than three contacts leave it under-constrained (free / rattler-like).
+		if (ci.wallContacts[i] + ci.pairContacts[i] >= 3) {
+			field.sources[SrcFixed].push_back(i);
+		} else {
+			field.sources[SrcFree].push_back(i);
+		}
+	}
+	for (size_t k = 0; k < field.v2.size(); ++k) {
+		if ((k & 31) == 0 && restMilliSec() <= 0) { return false; }
+		const int id = static_cast<int>(k);
+		field.destinations[DstAll].push_back(id);
+		if (voidTouchesBoundary(field.v2[k], pr.voidBoundaryTol)) {
+			field.destinations[DstBoundary].push_back(id);
+		} else {
+			field.destinations[DstInterior].push_back(id);
+		}
+	}
+	return restMilliSec() > 0;
+}
+
+struct BatchMoveResult {
+	common::Positions p;
+	int moved;
+	Coord cap;
+
+	BatchMoveResult() : moved(0), cap(0.0) {}
+};
+
+// Match a whole source list against the one-use destinations of V2.  With lambda=1 the largest
+// fitting void is selected.  `slackOrder` is the explicit chi extension: loose circles choose
+// first, whereas the paper's radius order always processes larger circles first.
+BatchMoveResult applyBatchJump(const common::Layout& base, const std::vector<Coord>& a,
+	const JumpField& field, int sourceClass, int destClass, Coord sMove, Coord lambda,
+	bool slackOrder, const TimeLeft& restMilliSec)
+{
+	BatchMoveResult result;
+	result.p = base.p;
+	const std::vector<int>& selectedSources = field.sources[sourceClass];
+	const std::vector<int>& selectedDestinations = field.destinations[destClass];
+	if (selectedSources.empty() || selectedDestinations.empty()) { return result; }
+	std::vector<int> order = selectedSources;
+	std::stable_sort(order.begin(), order.end(), [&](int i, int j) {
+		if (slackOrder && field.chi[i] != field.chi[j]) { return field.chi[i] > field.chi[j]; }
+		if (a[i] != a[j]) { return a[i] > a[j]; }
+		if (field.chi[i] != field.chi[j]) { return field.chi[i] > field.chi[j]; }
+		return i < j;
+	});
+	if (lambda < 0.0) { lambda = 0.0; }
+	if (lambda > 1.0) { lambda = 1.0; }
+	const Coord fitTol = 1e-9 * common::max2(1.0, sMove);
+	std::vector<unsigned char> used(field.v2.size(), 0);
+	int moved = 0;
+	for (size_t si = 0; si < order.size(); ++si) {
+		if (restMilliSec() <= 0) { break; }
+		const int i = order[si];
+		const Coord need = a[i] * sMove;
+		std::vector<int> fits;
+		for (size_t dk = 0; dk < selectedDestinations.size(); ++dk) {
+			if ((dk & 31) == 0 && restMilliSec() <= 0) { break; }
+			const int d = selectedDestinations[dk];
+			if (used[d] || field.v2[d].r + fitTol < need) { continue; }
+			fits.push_back(d);
+		}
+		if (restMilliSec() <= 0) { break; }
+		if (fits.empty()) { continue; }
+		// The destination lists inherit V2's decreasing-radius order.  lambda=1 -> index 0,
+		// lambda=0 -> the last (smallest still fitting) destination.
+		const int index = static_cast<int>(std::llround(
+			(1.0 - lambda) * static_cast<Coord>(fits.size() - 1)));
+		const int d = fits[index < 0 ? 0 : ((index >= static_cast<int>(fits.size()))
+			? static_cast<int>(fits.size()) - 1 : index)];
+		result.p[i] = field.v2[d].c;
+		used[d] = 1;
+		++moved;
+	}
+	result.moved = moved;
+	if (moved > 0) { result.cap = geom::capScale(result.p, a); }
+	return result;
+}
+
+bool validBatchMove(const BatchMoveResult& r, Coord sMove) {
+	// A batch is constructed to be feasible at sMove.  Allow for the analytic tangency residual;
+	// the returned layout is still always priced by the exact capScale below.
+	return r.moved > 0 && r.cap > 0.0 && r.cap + 1e-6 * sMove >= sMove;
+}
+
+bool tryJumpSpec(const JumpField& field, const common::Layout& base, const std::vector<Coord>& a,
+	const JumpSpec& spec, Coord sMove, const common::Params& pr, common::Rng& rng,
+	const TimeLeft& restMilliSec, BatchMoveResult& result)
+{
+	if (restMilliSec() <= 0) { return false; }
+	const bool slackOrder = (pr.voidSlackOrderProb > 0.0
+		&& rng.random01() < pr.voidSlackOrderProb);
+	result = applyBatchJump(base, a, field, spec.source, spec.destination, sMove,
+		pr.voidLambda, slackOrder, restMilliSec);
+	return validBatchMove(result, sMove);
+}
+
+// Jump one or two batches into V2.  With probability `voidSlackOrderProb`, chi chooses the source
+// priority; otherwise the source list is radius-sorted as in the paper.  A double protocol
+// (IA-FA, IA-FI, AA-FA, IB-BA) rebuilds contacts and voids between its two jumps.
 bool jumpIntoVoid(common::Layout& out, const common::Layout& current, const std::vector<Coord>& a,
 	const common::Params& pr, common::Rng& rng, const TimeLeft& restMilliSec)
 {
 	if (restMilliSec() <= 0) { return false; }
 	const int n = static_cast<int>(a.size());
-	std::vector<int> contacts(static_cast<size_t>(n), 0);
-	for (int i = 0; i < n; ++i) {
-		for (int j = 0; j < i; ++j) {
-			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
-				- (a[i] + a[j]) * current.s <= pr.contactTol) { ++contacts[i]; ++contacts[j]; }
-		}
-		for (int w = 0; w < 4; ++w) {
-			if (wallGap(current.p[i], w) - a[i] * current.s <= pr.contactTol) { ++contacts[i]; }
-		}
-	}
-	std::vector<int> order(static_cast<size_t>(n));
-	for (int i = 0; i < n; ++i) { order[i] = i; }
-	std::stable_sort(order.begin(), order.end(), [&](int i, int j) {
-		if (contacts[i] != contacts[j]) { return contacts[i] > contacts[j]; }
-		return a[i] < a[j];
-	});
-	const int tries = (n > 6) ? 6 : n;
+	if (n < 2) { return false; }
+	const JumpSpec allSpecs[] = {
+		{SrcAll, DstAll}, {SrcAll, DstBoundary}, {SrcAll, DstInterior},
+		{SrcBoundary, DstAll}, {SrcBoundary, DstBoundary}, {SrcBoundary, DstInterior},
+		{SrcFixed, DstAll}, {SrcFixed, DstBoundary}, {SrcFixed, DstInterior},
+		{SrcInterior, DstAll}, {SrcInterior, DstBoundary}, {SrcInterior, DstInterior},
+		{SrcFree, DstAll}, {SrcFree, DstBoundary}, {SrcFree, DstInterior}
+	};
+	struct Protocol { JumpSpec first; JumpSpec second; };
+	const Protocol protocols[] = {
+		{{SrcInterior, DstAll}, {SrcFixed, DstAll}},       // IA-FA
+		{{SrcInterior, DstAll}, {SrcFixed, DstInterior}},  // IA-FI
+		{{SrcAll, DstAll}, {SrcFixed, DstAll}},            // AA-FA
+		{{SrcInterior, DstBoundary}, {SrcBoundary, DstAll}} // IB-BA
+	};
+	const int allCount = static_cast<int>(sizeof(allSpecs) / sizeof(allSpecs[0]));
+	const int protocolCount = static_cast<int>(sizeof(protocols) / sizeof(protocols[0]));
 	// A dense packing leaves voids smaller than its smallest circle.  Search at the current scale
 	// first; if nothing fits, allow the packing to be loosened by `voidShrinkTol` (the moved layout
 	// then restarts from that smaller scale and the compaction has to win the room back).
 	const Coord scales[2] = { out.s, out.s * (1.0 - pr.voidShrinkTol) };
 	for (int attempt = 0; attempt < 2 && restMilliSec() > 0; ++attempt) {
-		const Coord sVoid = scales[attempt];
-		std::vector<Void> voids;
-		findVoids(current, a, sVoid, pr.contactTol, voids, restMilliSec);
-		if (voids.empty()) { continue; }
-		for (int id = 0; id < tries && restMilliSec() > 0; ++id) {
-			const int slot = (id == tries - 1 && n > tries) ? id + rng.randomInt(n - id) : id;
-			const int i = order[slot];
-			const Coord need = a[i] * sVoid;
-			for (size_t v = 0; v < voids.size() && restMilliSec() > 0; ++v) {
-				if (voids[v].r < need) { continue; }
-				const Coord dx = voids[v].c[0] - current.p[i][0];
-				const Coord dy = voids[v].c[1] - current.p[i][1];
-				if (dx * dx + dy * dy <= need * need) { continue; } // own pocket: no structural change.
-				const Coord2d saved = out.p[i];
-				out.p[i] = voids[v].c;
-				const Coord cap = geom::capScale(out.p, a);
-				if (cap >= sVoid) {
-					out.s = common::min2(out.s, (1.0 - pr.eta) * cap);
-					return true;
+		const Coord sMove = scales[attempt];
+		JumpField field;
+		if (!buildJumpField(current, a, sMove, pr, restMilliSec, field)) { continue; }
+		const bool doubleJump = pr.useDoubleVoidJump
+			&& rng.random01() < pr.voidDoubleJumpProb;
+		int firstSource = -1, firstDest = -1;
+		int secondSource = -1, secondDest = -1;
+		if (doubleJump) {
+			const Protocol& protocol = protocols[rng.randomInt(protocolCount)];
+			firstSource = protocol.first.source;
+			firstDest = protocol.first.destination;
+			secondSource = protocol.second.source;
+			secondDest = protocol.second.destination;
+		} else {
+			const JumpSpec& spec = allSpecs[rng.randomInt(allCount)];
+			firstSource = spec.source;
+			firstDest = spec.destination;
+		}
+		BatchMoveResult first;
+		bool foundFirst = false;
+		foundFirst = tryJumpSpec(field, current, a, JumpSpec{firstSource, firstDest},
+			sMove, pr, rng, restMilliSec, first);
+		if (!foundFirst) {
+			// The randomly drawn class may be empty.  Try the other paper combinations without
+			// rebuilding the same V1/V2 field.
+			const int offset = rng.randomInt(allCount);
+			for (int k = 0; k < allCount && restMilliSec() > 0; ++k) {
+				const JumpSpec& spec = allSpecs[(offset + k) % allCount];
+				if (tryJumpSpec(field, current, a, spec, sMove, pr, rng, restMilliSec, first)) {
+					foundFirst = true;
+					break;
 				}
-				out.p[i] = saved;
 			}
 		}
+		if (!foundFirst) { continue; }
+
+		BatchMoveResult finalMove = first;
+		if (doubleJump && secondSource >= 0 && secondDest >= 0 && restMilliSec() > 0) {
+			// Rebuild contacts and voids at the configuration produced by the first jump.
+			common::Layout afterFirst(first.p, sMove);
+			JumpField secondField;
+			if (buildJumpField(afterFirst, a, sMove, pr, restMilliSec, secondField)) {
+				BatchMoveResult second;
+				if (tryJumpSpec(secondField, afterFirst, a, JumpSpec{secondSource, secondDest},
+					sMove, pr, rng, restMilliSec, second)) {
+					finalMove = second;
+				}
+			}
+		}
+		out.p = finalMove.p;
+		out.s = common::min2(out.s, (1.0 - pr.eta) * finalMove.cap);
+		return true;
 	}
 	return false;
 }
@@ -2099,10 +2395,130 @@ common::Layout compact(const common::Layout& start, const std::vector<Coord>& a,
 	return localBest;
 }
 
-// Complete mechanism C: at a fixed candidate scale, use the independent overlap energy as the
-// objective of a threshold search.  Unlike the probe version above, states with E > 0 are legal
-// here; only a state whose energy reaches `energyFeasibleTol` is turned back into a feasible
-// layout and reported after `verify`.
+// Mechanism C is an iterated outer loop.  Each trial is one independent multi-start:
+// random centers in the current best container -> fixed-scale threshold search -> container
+// adjustment (deep SUMT + contact solve) -> verified report.  A successful adjustment resets
+// the loop to the new best; an unsuccessful one switches URP/SRP before the next random start.
+
+struct FixedScaleBudget {
+	int iterations;
+	int noImprove;
+};
+
+struct FixedScaleResult {
+	common::Positions p;
+	Coord energy;
+	bool feasible;
+
+	FixedScaleResult() : energy(common::Inf), feasible(false) {}
+};
+
+// Paper 2 uses MaxIter=1000 total DTS iterations; paper 1 stops after 400 consecutive
+// non-improving rounds.  Small instances retain the historical 40/20 values.  From n=9 to 32
+// the budget is interpolated to those paper values; very short C bursts also keep 40/20.
+FixedScaleBudget fixedScaleBudget(const common::Params& pr, int n, long long remainingMs) {
+	FixedScaleBudget budget;
+	budget.iterations = pr.energyInnerIter;
+	budget.noImprove = pr.energyInnerNoImprove;
+	if (n < pr.energyAdaptiveMinCircles || remainingMs < pr.energyAdaptiveMinTimeMs) {
+		return budget;
+	}
+	Coord fraction = 1.0;
+	if (pr.energyAdaptiveFullCircles > pr.energyAdaptiveMinCircles) {
+		fraction = static_cast<Coord>(n - pr.energyAdaptiveMinCircles + 1)
+			/ static_cast<Coord>(pr.energyAdaptiveFullCircles - pr.energyAdaptiveMinCircles + 1);
+		fraction = common::max2(0.0, common::min2(1.0, fraction));
+	}
+	const int maxIter = (pr.energyInnerIterMax > budget.iterations)
+		? pr.energyInnerIterMax : budget.iterations;
+	const int maxNoImprove = (pr.energyInnerNoImproveMax > budget.noImprove)
+		? pr.energyInnerNoImproveMax : budget.noImprove;
+	budget.iterations = static_cast<int>(std::lround(budget.iterations
+		+ (maxIter - budget.iterations) * fraction));
+	budget.noImprove = static_cast<int>(std::lround(budget.noImprove
+		+ (maxNoImprove - budget.noImprove) * fraction));
+	return budget;
+}
+
+FixedScaleResult thresholdSearchAtScale(const std::vector<Coord>& a,
+	const common::Positions& initial, Coord sTarget, common::Rng& rng,
+	const common::Params& pr, const TimeLeft& restMilliSec,
+	bool& useSrpNow, long long& srpT)
+{
+	const int n = static_cast<int>(a.size());
+	const Coord feasibleTol = pr.energyFeasibleTol * sTarget * sTarget;
+	auto localMinimize = [&](common::Positions& p) {
+		if (pr.useTwoStageLocal && n >= pr.twoStageMinCircles) {
+			return energy::minimizeOverlapTwoStage(p, a, sTarget, restMilliSec,
+				pr.energyLocalIter, pr.twoStageCoarseGradTol,
+				pr.twoStageFineGradTol, pr.twoStageDCut);
+		}
+		return energy::minimizeOverlap(p, a, sTarget, restMilliSec,
+			pr.energyLocalIter, pr.energyGradTol * sTarget);
+	};
+
+	FixedScaleResult result;
+	common::Positions current = initial;
+	Coord currentE = (restMilliSec() > 0)
+		? localMinimize(current) : energy::overlapEnergy(current, a, sTarget);
+	result.p = current;
+	result.energy = currentE;
+	result.feasible = (currentE <= feasibleTol);
+	if (result.feasible || restMilliSec() <= 0) { return result; }
+
+	const FixedScaleBudget budget = fixedScaleBudget(pr, n, restMilliSec());
+	Coord energyTheta = pr.energyThetaInitial;
+	int accepted = 0;
+	int rejected = 0;
+	int noImprove = 0;
+	for (int it = 0; it < budget.iterations && restMilliSec() > 0; ++it) {
+		common::Positions trial = current;
+		if (useSrpNow) {
+			const Coord eta = pr.srpEtaMin + 0.5 * (pr.srpEtaMax - pr.srpEtaMin)
+				* (1.0 + std::sin(common::TwoPi * static_cast<Coord>(srpT)
+					/ static_cast<Coord>((pr.srpPeriod > 0) ? pr.srpPeriod : 1)));
+			energy::sequentialRandomPerturb(trial, a, sTarget, eta,
+				pr.srpImax, pr.srpSteps, pr.srpSigma, pr.srpBeta, rng, restMilliSec);
+		} else {
+			const Coord amp = pr.energyPerturb * sTarget;
+			for (int i = 0; i < n; ++i) {
+				trial[i][0] += rng.randomIn(-amp, amp);
+				trial[i][1] += rng.randomIn(-amp, amp);
+			}
+		}
+		++srpT;
+		if (restMilliSec() <= 0) { break; }
+		const Coord trialE = localMinimize(trial);
+		const Coord deltaE = trialE - currentE;
+		const Coord threshold = energyTheta * sTarget * sTarget;
+		if (deltaE < threshold && deltaE != 0.0) {
+			current = trial;
+			currentE = trialE;
+			++accepted;
+		} else {
+			++rejected;
+		}
+		energyTheta = accepted > pr.acceptRejectRatio * rejected
+			? energyTheta * pr.energyThetaFactor
+			: energyTheta / pr.energyThetaFactor;
+		energyTheta = common::max2(pr.energyThetaMin,
+			common::min2(energyTheta, pr.energyThetaMax));
+
+		if (trialE < result.energy) {
+			result.energy = trialE;
+			result.p = trial;
+			noImprove = 0;
+		} else if (++noImprove >= budget.noImprove) {
+			break;
+		}
+		if (result.energy <= feasibleTol) {
+			result.feasible = true;
+			break;
+		}
+	}
+	return result;
+}
+
 void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common::Rng& rng,
 	const common::Params& pr, Coord rMax, const TimeLeft& restMilliSec,
 	const std::function<bool(const common::Layout&, CenterCoords&)>& verify,
@@ -2110,121 +2526,76 @@ void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common:
 {
 	const int n = static_cast<int>(a.size());
 	const Coord sMax = geom::scaleUpperBound(a);
-	Coord targetStep = pr.energyTargetStep;
-	if (!(targetStep > 0.0) || n <= 1) { return; }
+	if (n <= 1) { return; }
 	bool useSrpNow = false; // the paper starts with URP (Flag = 1).
 	long long srpT = 0;
-	long long targetAttempts = 0;
+	bool warmStart = true; // after an improvement keep the best basin; then sample independently.
+	const long long sliceStart = restMilliSec();
+	long long trialCapMs = 0;
+	if (sliceStart > 0 && n >= pr.energyTrialBudgetMinCircles
+		&& pr.energyTrialBudgetFraction > 0.0) {
+		const Coord fraction = common::min2(1.0, pr.energyTrialBudgetFraction);
+		trialCapMs = static_cast<long long>(fraction * static_cast<Coord>(sliceStart));
+		if (trialCapMs < pr.energyTrialMinMs) { trialCapMs = pr.energyTrialMinMs; }
+		if (trialCapMs > sliceStart) { trialCapMs = sliceStart; }
+	}
 
 	while (restMilliSec() > 0 && best.s < sMax * (1.0 - pr.boundTol)) {
-		const Coord sTarget = common::min2(sMax, best.s * (1.0 + targetStep));
-		if (!(sTarget > best.s)) { break; }
-		const Coord feasibleTol = pr.energyFeasibleTol * sTarget * sTarget;
-		auto localMinimize = [&](common::Positions& p) {
-			if (pr.useTwoStageLocal && n >= pr.twoStageMinCircles) {
-				return energy::minimizeOverlapTwoStage(p, a, sTarget, restMilliSec,
-					pr.energyLocalIter, pr.twoStageCoarseGradTol,
-					pr.twoStageFineGradTol, pr.twoStageDCut);
-			}
-			return energy::minimizeOverlap(p, a, sTarget, restMilliSec,
-				pr.energyLocalIter, pr.energyGradTol * sTarget);
-		};
-
-		common::Positions current;
-		if (targetAttempts > 0 && pr.energyRandomStartProb > 0.0
-			&& rng.random01() < pr.energyRandomStartProb) {
-			current.resize(static_cast<size_t>(n));
+		// The fixed-scale threshold search works in the current best container.  It does not
+		// raise the target itself: only AdjustContainer (deep SUMT + contacts below) may turn
+		// a newly sampled feasible basin into a larger feasible scale.
+		const Coord sTarget = best.s;
+		if (!(sTarget > 0.0)) { break; }
+		common::Positions initial;
+		const bool randomStart = !warmStart && (pr.energyRandomStartProb > 0.0
+			&& rng.random01() < pr.energyRandomStartProb);
+		warmStart = false;
+		if (randomStart) {
+			initial.resize(static_cast<size_t>(n));
 			for (int i = 0; i < n; ++i) {
 				const Coord margin = a[i] * sTarget;
 				if (margin < 0.5) {
-					current[i][0] = rng.randomIn(margin, 1.0 - margin);
-					current[i][1] = rng.randomIn(margin, 1.0 - margin);
+					initial[i][0] = rng.randomIn(margin, 1.0 - margin);
+					initial[i][1] = rng.randomIn(margin, 1.0 - margin);
 				} else {
-					current[i][0] = 0.5;
-					current[i][1] = 0.5;
+					initial[i][0] = 0.5;
+					initial[i][1] = 0.5;
 				}
 			}
 		} else {
-			current = best.p;
-		}
-		++targetAttempts;
-		Coord currentE = localMinimize(current);
-		common::Positions bestPos = current;
-		Coord bestE = currentE;
-		bool found = (bestE <= feasibleTol);
-
-		Coord energyTheta = pr.energyThetaInitial;
-		int accepted = 0;
-		int rejected = 0;
-		int noImprove = 0;
-		for (int it = 0; it < pr.energyInnerIter && !found && restMilliSec() > 0; ++it) {
-			common::Positions trial = current;
-			if (useSrpNow) {
-				const Coord etaMin = pr.srpEtaMin;
-				const Coord etaMax = pr.srpEtaMax;
-				const int period = (pr.srpPeriod > 0) ? pr.srpPeriod : 1;
-				const Coord eta = etaMin + 0.5 * (etaMax - etaMin)
-					* (1.0 + std::sin(common::TwoPi * static_cast<Coord>(srpT)
-						/ static_cast<Coord>(period)));
-				energy::sequentialRandomPerturb(trial, a, sTarget, eta,
-					pr.srpImax, pr.srpSteps, pr.srpSigma, pr.srpBeta, rng, restMilliSec);
-			} else {
-				const Coord amp = pr.energyPerturb * sTarget;
-				for (int i = 0; i < n; ++i) {
-					trial[i][0] += rng.randomIn(-amp, amp);
-					trial[i][1] += rng.randomIn(-amp, amp);
-				}
-			}
-			++srpT;
-			if (restMilliSec() <= 0) { break; }
-			const Coord trialE = localMinimize(trial);
-			const Coord deltaE = trialE - currentE;
-			const Coord threshold = energyTheta * sTarget * sTarget;
-			if (deltaE < threshold && deltaE != 0.0) {
-				current = trial;
-				currentE = trialE;
-				++accepted;
-			} else {
-				++rejected;
-			}
-			energyTheta = accepted > pr.acceptRejectRatio * rejected
-				? energyTheta * pr.energyThetaFactor
-				: energyTheta / pr.energyThetaFactor;
-			energyTheta = common::max2(pr.energyThetaMin,
-				common::min2(energyTheta, pr.energyThetaMax));
-
-			if (trialE < bestE) {
-				bestE = trialE;
-				bestPos = trial;
-				noImprove = 0;
-			} else if (++noImprove >= pr.energyInnerNoImprove) {
-				break;
-			}
-			if (bestE <= feasibleTol) { found = true; }
+			initial = best.p;
 		}
 
-		if (restMilliSec() <= 0) { break; }
-		// Do not require the inner search to reach E = 0 exactly.  If its best center layout
-		// already supports a larger feasible scale, convert it now; this is what lets an
-		// almost-feasible state from a different contact topology feed back into the search.
-		const Coord cap = geom::capScale(bestPos, a);
-		if (cap > best.s) {
-			common::Layout candidate(bestPos, cap);
-			fit::exactPolish(candidate, a, pr, restMilliSec, false);
+		const long long trialStart = restMilliSec();
+		TimeLeft trialTime = restMilliSec;
+		if (trialCapMs > 0) {
+			const long long allowed = common::min2(trialCapMs, trialStart);
+			const long long stopAt = trialStart - allowed;
+			trialTime = [&restMilliSec, stopAt]() { return restMilliSec() - stopAt; };
+		}
+		const FixedScaleResult result = thresholdSearchAtScale(a, initial, sTarget, rng, pr,
+			trialTime, useSrpNow, srpT);
+		// Do not lose a candidate just because this trial used its whole slice.  Pricing it is
+		// O(n^2); if the overall slice has also expired only cap pricing is performed here.
+		const Coord cap = geom::capScale(result.p, a);
+		if (cap > 0.0 && (result.feasible || cap > best.s)) {
+			common::Layout candidate(result.p, cap);
+			// P0-1: adjust the container after every successful threshold search.  The deep
+			// SUMT/contact polish is the square-container counterpart of paper 1 algorithm 5
+			// and paper 2 algorithm 4.  It is verified before the best snapshot is replaced.
+			fit::exactPolish(candidate, a, pr, restMilliSec, restMilliSec() > 0);
 			CenterCoords output;
 			if (candidate.s > best.s && verify(candidate, output)) {
 				best = candidate;
 				report(output, rMax / best.s);
-				targetAttempts = 0;
-				targetStep = common::min2(pr.energyTargetStepMax,
-					targetStep * pr.energyTargetGrow);
+				warmStart = true;
+				if (restMilliSec() <= 0) { break; }
 				continue;
 			}
 		}
-		// Shrink the step we actually tried when the proposed target hit the upper bound.
-		const Coord triedStep = sTarget == sMax ? (sTarget - best.s) / best.s : targetStep;
-		targetStep = common::max2(pr.energyTargetStepMin, triedStep * pr.energyTargetShrink);
-		if (common::min2(sMax, best.s * (1.0 + targetStep)) >= sTarget) { break; }
+		if (restMilliSec() <= 0) { break; }
+		// The trial did not improve the best container.  Paper 1 switches the perturbation
+		// type after such a failure; the next outer pass is an independent random start.
 		if (pr.useSrp) { useSrpNow = !useSrpNow; }
 	}
 }
@@ -2233,6 +2604,7 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	const TimeLeft& restMilliSec, const std::function<bool(const common::Layout&, CenterCoords&)>& verify,
 	const ReportNewOptima& report)
 {
+	const int n = static_cast<int>(a.size());
 	const Coord sMax = geom::scaleUpperBound(a);
 	const TimeLeft searchTimeLeft = [&]() { return restMilliSec() - pr.timeMarginMs; };
 	common::Layout base = geom::tighten(geom::rowLayout(a, rng, false), a, pr.eta);
@@ -2273,7 +2645,11 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	const bool energyEnabled = pr.useFullEnergySearch && a.size() > 1 && phaseStart > 1000;
 	long long burstBudgetLeft = 0;
 	if (energyEnabled) {
-		const Coord fraction = common::max2(0.0, common::min2(0.9, pr.energySearchFraction));
+		Coord fraction = pr.energySearchFraction;
+		if (n >= pr.energyAdaptiveMinCircles) {
+			fraction = common::max2(fraction, pr.energyLargeSearchFraction);
+		}
+		fraction = common::max2(0.0, common::min2(0.9, fraction));
 		energyReserve = static_cast<long long>(fraction * static_cast<Coord>(phaseStart));
 		const Coord burstFraction = common::max2(0.0, common::min2(0.9, pr.energyBurstBudgetFraction));
 		burstBudgetLeft = static_cast<long long>(burstFraction * static_cast<Coord>(phaseStart));
