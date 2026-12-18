@@ -153,8 +153,23 @@ struct Params {
 	int sumtInnerIter;         // iteration cap of one penalty subproblem (a fuse, not the target).
 	Coord sumtGradTol;         // gradient tolerance that ends one penalty subproblem (papers use 1e-13).
 	int exactMaxCircles;       // graphs above this size skip the two exact polish stages.
+	bool useSumtLbfgs = true;   // P1: solve the SUMT augmented objective with L-BFGS.
+	bool useSumtAdjacency = true; // P1: use the neighbour list in the fine SUMT stage.
+	int sumtCoarseIter = 8;    // full-pair coarse L-BFGS iterations per SUMT penalty round.
+	int sumtLbfgsIter = 400;   // L-BFGS iteration cap per SUMT round (separate from the LM fuse).
+	bool useSumtLbfgsWarmStart = true; // carry the L-BFGS history across SUMT lambda rounds.
+	Coord sumtDCut = 4.0;      // neighbour cutoff of the fine SUMT stage, in units of s.
+	int sumtAdjRebuildLimit = 2; // neighbour-list rebuilds before the full-pair fallback.
+	int sumtLbfgsMaxCircles = 0; // 0: no extra L-BFGS size cap; legacy LM keeps exactMaxCircles.
+	int contactMaxCircles = 128; // dense contact-equation solve is skipped above this n (0: no cap).
 	Coord contactTol;          // absolute gap below which a constraint counts as active.
 	int contactIter;           // damped Newton iterations of the contact solve.
+	bool useAdaptiveContactTol = false; // P1: choose the moves contact threshold from |V1|.
+	Coord contactTolMax = 1e-2; // upper bound of the adaptive threshold ladder.
+	Coord contactTolFactor = 10.0; // geometric step of the adaptive threshold ladder.
+	int contactTolMaxTries = 5; // maximum ladder increments after the base contactTol.
+	Coord contactVoidTarget = 2.0; // target |V1| / n (paper 3 section b reference).
+	Coord contactVoidBand = 0.25; // accepted relative band around the target |V1|.
 	Coord swapRadiusTol = 0.25; // swap only circles whose normalised radii differ by at most this.
 	Coord moveLossTol = 0.15;   // a discrete move must keep capScale >= (1-loss)*current.s.
 	int chainLimit = 5;         // longest contact chain rotated by the cyclic shift.
@@ -1063,6 +1078,54 @@ inline bool voidTouchesBoundary(const Void& v, Coord tol) {
 		common::min2(wallGap(v.c, 2), wallGap(v.c, 3))) <= v.r + tol;
 }
 
+// P1 (paper 3 section b): the contact threshold may exceed the numerical contact tolerance.
+// Start at `contactTol` and step upward geometrically until |V1| is near the paper's rough
+// reference 2N (relative band `contactVoidBand`), or until the threshold reaches `contactTolMax`.
+// The returned tolerance and the matching V1 are kept together so the contact graph, slackness
+// and destination voids all derive from the same graph.
+struct ContactTolChoice {
+	Coord tol;
+	std::vector<Void> v1;
+
+	ContactTolChoice() : tol(0.0) {}
+};
+
+ContactTolChoice chooseContactTolerance(const common::Layout& lay, const std::vector<Coord>& a,
+	Coord sGeo, const common::Params& pr, const TimeLeft& restMilliSec)
+{
+	ContactTolChoice best;
+	best.tol = pr.contactTol;
+	if (!pr.useAdaptiveContactTol || a.empty()) {
+		findVoids(lay, a, sGeo, best.tol, best.v1, restMilliSec);
+		return best;
+	}
+	const Coord target = common::max2(1.0, pr.contactVoidTarget * static_cast<Coord>(a.size()));
+	const Coord band = common::max2(0.0, common::min2(1.0, pr.contactVoidBand));
+	const Coord low = target * (1.0 - band);
+	const Coord high = target * (1.0 + band);
+	const Coord maxTol = common::max2(pr.contactTol, pr.contactTolMax);
+	const Coord factor = (pr.contactTolFactor > 1.0) ? pr.contactTolFactor : 10.0;
+	const int maxTries = common::max2(0, pr.contactTolMaxTries);
+	Coord tol = pr.contactTol;
+	Coord bestDist = common::Inf;
+	for (int attempt = 0; attempt <= maxTries && restMilliSec() > 0; ++attempt) {
+		std::vector<Void> v1;
+		findVoids(lay, a, sGeo, tol, v1, restMilliSec);
+		const Coord count = static_cast<Coord>(v1.size());
+		const Coord dist = std::fabs(count - target);
+		if (dist < bestDist) {
+			bestDist = dist;
+			best.tol = tol;
+			best.v1.swap(v1);
+		}
+		if (count >= low && count <= high) { return best; }
+		if (count > high || tol >= maxTol) { break; }
+		tol = common::min2(maxTol, tol * factor);
+		if (!(tol > best.tol)) { break; }
+	}
+	return best;
+}
+
 struct JumpField {
 	std::vector<Void> v1;
 	std::vector<Void> v2;
@@ -1080,11 +1143,12 @@ bool buildJumpField(const common::Layout& base, const std::vector<Coord>& a, Coo
 	field.chi.clear();
 	field.sources.assign(SrcClassCount, std::vector<int>());
 	field.destinations.assign(DstClassCount, std::vector<int>());
-	findVoids(base, a, sGeo, pr.contactTol, field.v1, restMilliSec);
+	ContactTolChoice choice = chooseContactTolerance(base, a, sGeo, pr, restMilliSec);
+	field.v1.swap(choice.v1);
 	if (field.v1.empty() || restMilliSec() <= 0) { return false; }
 	field.v2 = selectNonOverlappingVoids(field.v1, restMilliSec);
 	if (field.v2.empty() || restMilliSec() <= 0) { return false; }
-	const ContactInfo ci = buildContactInfo(base, a, pr.contactTol, restMilliSec);
+	const ContactInfo ci = buildContactInfo(base, a, choice.tol, restMilliSec);
 	if (restMilliSec() <= 0) { return false; }
 	field.chi = computeSlackness(base, a, sGeo, field.v1, ci, restMilliSec);
 	if (restMilliSec() <= 0) { return false; }
@@ -1285,13 +1349,14 @@ bool swapCircles(common::Layout& out, const common::Layout& current, const std::
 {
 	if (restMilliSec() <= 0) { return false; }
 	const int n = static_cast<int>(a.size());
+	const Coord contactTol = chooseContactTolerance(current, a, current.s, pr, restMilliSec).tol;
 	struct Pair { int i, j; };
 	std::vector<Pair> candidates;
 	for (int i = 0; i < n; ++i) {
 		for (int j = 0; j < i; ++j) {
 			if (std::fabs(a[i] - a[j]) > pr.swapRadiusTol) { continue; }
 			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
-				- (a[i] + a[j]) * current.s > pr.contactTol) { continue; }
+				- (a[i] + a[j]) * current.s > contactTol) { continue; }
 			Pair q; q.i = i; q.j = j;
 			candidates.push_back(q);
 		}
@@ -1319,11 +1384,12 @@ bool cyclicShift(common::Layout& out, const common::Layout& current, const std::
 	if (restMilliSec() <= 0) { return false; }
 	const int n = static_cast<int>(a.size());
 	if (n < 4) { return false; }
+	const Coord contactTol = chooseContactTolerance(current, a, current.s, pr, restMilliSec).tol;
 	std::vector<std::vector<int>> adj(static_cast<size_t>(n));
 	for (int i = 0; i < n; ++i) {
 		for (int j = 0; j < i; ++j) {
 			if (std::hypot(current.p[i][0] - current.p[j][0], current.p[i][1] - current.p[j][1])
-				- (a[i] + a[j]) * current.s <= pr.contactTol) {
+				- (a[i] + a[j]) * current.s <= contactTol) {
 				adj[i].push_back(j);
 				adj[j].push_back(i);
 			}
@@ -1771,6 +1837,235 @@ Coord minimizeAugmented(std::vector<Coord>& x, const std::vector<Coord>& a, Coor
 	return std::sqrt(norm2);
 }
 
+// P1: value and gradient of `0.5 * (1 / (lambda * s^2) + E(x))`, i.e. half the SUMT objective.
+// The gradient is `J^T r` of the penalty residual rows, matching the LM stopping norm.  When
+// `neighbors` is non-null, pair terms only visit `neighbors[i]` (entries j < i); all four wall
+// terms and the container pull are always kept.  Overlap pairs are sparse near a feasible layout,
+// so this turns each L-BFGS evaluation from O(n^2) into roughly O(n) pair tests.
+Coord augmentedHalfValueAndGradient(const std::vector<Coord>& x, const std::vector<Coord>& a,
+	Coord lambda, std::vector<Coord>& grad,
+	const std::vector<std::vector<int>>* neighbors = nullptr)
+{
+	const int n = static_cast<int>(a.size());
+	const int dim = 2 * n + 1;
+	grad.assign(static_cast<size_t>(dim), 0.0);
+	const Coord s = x[2 * n];
+	if (!(s > 0.0) || !std::isfinite(s)) { return common::Inf; }
+	Coord value = 0.5 / (lambda * s * s);
+	grad[2 * n] = -1.0 / (lambda * s * s * s);
+	auto addPair = [&](int i, int j) {
+		const Coord dx = x[2 * i] - x[2 * j];
+		const Coord dy = x[2 * i + 1] - x[2 * j + 1];
+		const Coord dist = std::hypot(dx, dy);
+		const Coord target = a[i] + a[j];
+		const Coord overlap = target * s - dist;
+		if (!(overlap > 0.0)) { return; }
+		value += 0.5 * overlap * overlap;
+		const Coord ux = (dist > 0.0) ? (dx / dist) : 1.0;
+		const Coord uy = (dist > 0.0) ? (dy / dist) : 0.0;
+		grad[2 * i] -= overlap * ux;
+		grad[2 * i + 1] -= overlap * uy;
+		grad[2 * j] += overlap * ux;
+		grad[2 * j + 1] += overlap * uy;
+		grad[2 * n] += overlap * target;
+	};
+	Coord gx = 0.0;
+	Coord gy = 0.0;
+	for (int i = 0; i < n; ++i) {
+		for (int w = 0; w < 4; ++w) {
+			const Coord h = wallGapAt(x, i, w, gx, gy);
+			const Coord overlap = a[i] * s - h;
+			if (!(overlap > 0.0)) { continue; }
+			value += 0.5 * overlap * overlap;
+			grad[2 * i] -= overlap * gx;
+			grad[2 * i + 1] -= overlap * gy;
+			grad[2 * n] += overlap * a[i];
+		}
+		if (neighbors != nullptr) {
+			const std::vector<int>& nb = (*neighbors)[i];
+			for (size_t k = 0; k < nb.size(); ++k) { addPair(i, nb[k]); }
+		} else {
+			for (int j = 0; j < i; ++j) { addPair(i, j); }
+		}
+	}
+	return value;
+}
+
+// P1: persistent L-BFGS memory shared by the coarse/fine calls within one SUMT solve.  The caller
+// keeps it across the lambda rounds (warm start) and clears it when the neighbour model changes.
+struct SumtLbfgsHistory {
+	std::vector<std::vector<Coord>> sHist;
+	std::vector<std::vector<Coord>> yHist;
+	std::vector<Coord> rhoHist;
+
+	void clear() {
+		sHist.clear();
+		yHist.clear();
+		rhoHist.clear();
+	}
+};
+
+// P1: L-BFGS on the SUMT augmented objective over `(p_0, ..., p_{n-1}, s)`.  The line search is
+// Armijo backtracking on the same half objective; the history uses a relative curvature guard so
+// that it remains usable down to the 1e-13 gradient tolerance.
+Coord minimizeAugmentedLbfgs(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
+	const TimeLeft& restMilliSec, int maxIter, Coord gradTol, SumtLbfgsHistory& history,
+	const std::vector<std::vector<int>>* neighbors = nullptr)
+{
+	const int n = static_cast<int>(a.size());
+	const int dim = 2 * n + 1;
+	auto dot = [&](const std::vector<Coord>& u, const std::vector<Coord>& v) {
+		Coord z = 0.0;
+		for (int k = 0; k < dim; ++k) { z += u[k] * v[k]; }
+		return z;
+	};
+	auto maxAbs = [&](const std::vector<Coord>& v) {
+		Coord z = 0.0;
+		for (int k = 0; k < dim; ++k) { z = common::max2(z, std::fabs(v[k])); }
+		return z;
+	};
+	std::vector<Coord> g(static_cast<size_t>(dim)), gNew(static_cast<size_t>(dim));
+	std::vector<Coord> xNew(static_cast<size_t>(dim)), d(static_cast<size_t>(dim));
+	std::vector<Coord> q(static_cast<size_t>(dim)), tmp(static_cast<size_t>(dim));
+	if (!history.sHist.empty() && static_cast<int>(history.sHist.back().size()) != dim) {
+		history.clear();
+	}
+	std::vector<std::vector<Coord>>& sHist = history.sHist;
+	std::vector<std::vector<Coord>>& yHist = history.yHist;
+	std::vector<Coord>& rhoHist = history.rhoHist;
+	const int memory = 8;
+
+	Coord value = augmentedHalfValueAndGradient(x, a, lambda, g, neighbors);
+	for (int iter = 0; iter < maxIter && restMilliSec() > 0; ++iter) {
+		if (!std::isfinite(value) || maxAbs(g) <= gradTol) { break; }
+		const int m = static_cast<int>(sHist.size());
+		std::vector<Coord> alpha(static_cast<size_t>(m), 0.0);
+		q = g;
+		for (int k = m - 1; k >= 0; --k) {
+			alpha[k] = rhoHist[k] * dot(sHist[k], q);
+			for (int idx = 0; idx < dim; ++idx) { q[idx] -= alpha[k] * yHist[k][idx]; }
+		}
+		Coord gamma = 1.0;
+		if (m > 0) {
+			const Coord yy = dot(yHist[m - 1], yHist[m - 1]);
+			if (yy > 0.0) { gamma = dot(sHist[m - 1], yHist[m - 1]) / yy; }
+		}
+		for (int idx = 0; idx < dim; ++idx) { tmp[idx] = gamma * q[idx]; }
+		for (int k = 0; k < m; ++k) {
+			const Coord beta = rhoHist[k] * dot(yHist[k], tmp);
+			for (int idx = 0; idx < dim; ++idx) {
+				tmp[idx] += sHist[k][idx] * (alpha[k] - beta);
+			}
+		}
+		for (int idx = 0; idx < dim; ++idx) { d[idx] = -tmp[idx]; }
+		Coord dg = dot(d, g);
+		if (!(dg < 0.0)) {
+			for (int idx = 0; idx < dim; ++idx) { d[idx] = -g[idx]; }
+			dg = dot(d, g);
+			sHist.clear();
+			yHist.clear();
+			rhoHist.clear();
+		}
+		Coord step = 1.0;
+		Coord trialValue = value;
+		bool accepted = false;
+		for (int ls = 0; ls < 40 && restMilliSec() > 0; ++ls) {
+			for (int idx = 0; idx < dim; ++idx) { xNew[idx] = x[idx] + step * d[idx]; }
+			if (!(xNew[2 * n] > 0.0)) { step *= 0.5; continue; }
+			trialValue = augmentedHalfValueAndGradient(xNew, a, lambda, gNew, neighbors);
+			if (std::isfinite(trialValue) && trialValue <= value + 1e-4 * step * dg) {
+				accepted = true;
+				break;
+			}
+			step *= 0.5;
+		}
+		if (!accepted) { break; }
+
+		std::vector<Coord> sVec(static_cast<size_t>(dim)), yVec(static_cast<size_t>(dim));
+		for (int idx = 0; idx < dim; ++idx) {
+			sVec[idx] = xNew[idx] - x[idx];
+			yVec[idx] = gNew[idx] - g[idx];
+		}
+		const Coord sy = dot(sVec, yVec);
+		const Coord ss = dot(sVec, sVec);
+		const Coord yy = dot(yVec, yVec);
+		const Coord curvGuard = 1e-24 * std::sqrt(ss * yy);
+		if (sy > curvGuard && sy > 0.0) {
+			if (static_cast<int>(sHist.size()) == memory) {
+				sHist.erase(sHist.begin());
+				yHist.erase(yHist.begin());
+				rhoHist.erase(rhoHist.begin());
+			}
+			sHist.push_back(sVec);
+			yHist.push_back(yVec);
+			rhoHist.push_back(1.0 / sy);
+		} else {
+			sHist.clear();
+			yHist.clear();
+			rhoHist.clear();
+		}
+		x = xNew;
+		g = gNew;
+		value = trialValue;
+	}
+	return value;
+}
+
+// Neighbour lists for the fine SUMT stage: all entries j < i with distance < dCut * s.  An
+// overlap requires distance < (a_i + a_j) * s <= 2 * s, so the default dCut = 4 gives a factor-two
+// geometric margin even while s grows inside one penalty round.
+std::vector<std::vector<int>> buildSumtNeighbors(const std::vector<Coord>& x,
+	const std::vector<Coord>& a, Coord dCut)
+{
+	const int n = static_cast<int>(a.size());
+	std::vector<std::vector<int>> neighbors(static_cast<size_t>(n));
+	const Coord cutoff = dCut * x[2 * n];
+	if (!(cutoff > 0.0)) { return neighbors; }
+	const Coord cutoff2 = cutoff * cutoff;
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = x[2 * i] - x[2 * j];
+			const Coord dy = x[2 * i + 1] - x[2 * j + 1];
+			if (dx * dx + dy * dy < cutoff2) { neighbors[i].push_back(j); }
+		}
+	}
+	return neighbors;
+}
+
+// One SUMT penalty round with the P1 solver.  A short full-pair coarse L-BFGS stage stabilises
+// the local configuration; the fine stage uses the neighbour list.  After the fine stage the full
+// pair energy is re-evaluated: if an omitted pair overlaps, the list is rebuilt at the new
+// positions and the fine solve is repeated; after the rebuild budget the full-pair L-BFGS is the
+// fallback.  The caller still prices the final layout with the full `capScale` and `verify`.
+void minimizeAugmentedRound(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
+	const common::Params& pr, const TimeLeft& restMilliSec, SumtLbfgsHistory& history)
+{
+	const int fineIter = (pr.sumtLbfgsIter > 0) ? pr.sumtLbfgsIter : pr.sumtInnerIter;
+	if (!pr.useSumtAdjacency || !(pr.sumtDCut > 0.0)) {
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, nullptr);
+		return;
+	}
+	const int coarseIter = common::max2(0, pr.sumtCoarseIter);
+	if (coarseIter > 0 && restMilliSec() > 0) {
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, coarseIter, pr.sumtGradTol, history, nullptr);
+	}
+	const int rebuildLimit = common::max2(0, pr.sumtAdjRebuildLimit);
+	std::vector<Coord> scratch;
+	for (int rebuild = 0; rebuild <= rebuildLimit && restMilliSec() > 0; ++rebuild) {
+		const std::vector<std::vector<int>> neighbors = buildSumtNeighbors(x, a, pr.sumtDCut);
+		const Coord neighborValue = minimizeAugmentedLbfgs(x, a, lambda, restMilliSec,
+			fineIter, pr.sumtGradTol, history, &neighbors);
+		const Coord fullValue = augmentedHalfValueAndGradient(x, a, lambda, scratch, nullptr);
+		const Coord eps = 1e-28 * common::max2(1.0, std::fabs(neighborValue));
+		if (!(fullValue > neighborValue + eps)) { return; }
+		// The neighbour model missed an overlapping pair; discard the history learned from it.
+		history.clear();
+	}
+	if (restMilliSec() > 0) {
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, nullptr);
+	}
+}
+
 // one constraint of the contact system: a circle pair (`type` 0) or a circle-wall contact (1).
 struct Contact {
 	int type;
@@ -1928,7 +2223,12 @@ Coord exactPolish(common::Layout& layout, const std::vector<Coord>& a, const com
 		bestCap = common::max2(bestCap, refine(layout, a, 1e-6, restMilliSec, iterations));
 	}
 	layout.s = (1.0 - pr.reportSink) * bestCap;
-	if (!deep || n > pr.exactMaxCircles || restMilliSec() <= 0) { return bestCap; }
+	if (!deep || restMilliSec() <= 0) { return bestCap; }
+	if (pr.useSumtLbfgs) {
+		if (pr.sumtLbfgsMaxCircles > 0 && n > pr.sumtLbfgsMaxCircles) { return bestCap; }
+	} else if (n > pr.exactMaxCircles) {
+		return bestCap; // the legacy dense LM still keeps the old size gate.
+	}
 
 	std::vector<Coord> x(static_cast<size_t>(2 * n + 1));
 	for (int i = 0; i < n; ++i) {
@@ -1939,8 +2239,14 @@ Coord exactPolish(common::Layout& layout, const std::vector<Coord>& a, const com
 
 	Coord lambda = pr.sumtLambdaInit;
 	Coord mu = 1e-4;
+	SumtLbfgsHistory lbfgsHistory;
 	for (int k = 0; k < pr.sumtRounds && restMilliSec() > 0; ++k) {
-		minimizeAugmented(x, a, lambda, restMilliSec, pr.sumtInnerIter, pr.sumtGradTol, mu);
+		if (pr.useSumtLbfgs) {
+			if (!pr.useSumtLbfgsWarmStart) { lbfgsHistory.clear(); }
+			minimizeAugmentedRound(x, a, lambda, pr, restMilliSec, lbfgsHistory);
+		} else {
+			minimizeAugmented(x, a, lambda, restMilliSec, pr.sumtInnerIter, pr.sumtGradTol, mu);
+		}
 		lambda *= pr.sumtLambdaFactor;
 	}
 
@@ -1954,7 +2260,8 @@ Coord exactPolish(common::Layout& layout, const std::vector<Coord>& a, const com
 	};
 	common::Positions polished = centersOf(x);
 	Coord polishedCap = geom::capScale(polished, a);
-	if (polishedCap > 0.0 && pr.contactIter > 0 && restMilliSec() > 0) {
+	if (polishedCap > 0.0 && pr.contactIter > 0 && restMilliSec() > 0
+		&& (pr.contactMaxCircles <= 0 || n <= pr.contactMaxCircles)) {
 		solveContacts(x, a, polishedCap * (1.0 - pr.reportSink), pr.contactTol, pr.contactIter, restMilliSec);
 		common::Positions rebalanced = centersOf(x);
 		const Coord rebalancedCap = geom::capScale(rebalanced, a);

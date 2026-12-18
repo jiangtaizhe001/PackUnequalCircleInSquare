@@ -3,7 +3,7 @@
 本文记录从 `paper/` 三篇论文中整理出的、面向大规模实例（尤其是 $n\ge9$ 和 $n\ge32$）的增量优化机制。
 A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md)；
 本文不重复其伪代码，只说明"大 $n$ 时还缺什么、下一步按什么顺序补"。
-2026-12-17 已完成三个 P0 机制；§1–§4 保留调研时的缺口分析与优先级，实际落地口径和参数见 §5。
+2026-12-17 已完成三个 P0 机制；2026-12-18 已落地两项 P1 机制。§1–§4 保留调研时的缺口分析与优先级，实际落地口径和参数见 §5（P0）与 §6（P1）。
 
 ## 0. 背景与时间尺度
 
@@ -26,8 +26,8 @@ A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1
 | P0 | 外层多起点 + 每次阈值搜索后容器调整 | 论文1 §4.1 算法1；论文2 §3.1 算法1 | 大 $n$ 需要多次独立采样不同拓扑 | **已实现**：完整版 C 的外层循环改为「随机圆心 → 固定尺度 DTS → 深 SUMT/接触调整 → 复核上报」，$n\ge9$ 的尾段预算提高到 25%；见 §5.1 |
 | P0 | 固定尺度 DTS 的迭代预算 | 论文2 §3.4（`MaxIter=1000`）；论文1 §4.4（连续 400 轮无改进） | 当前每个目标尺度搜索过早停止 | **已实现**：$n$ 从 9 到 32 时，迭代上限由 40 线性增至 1000，无改进上限由 20 增至 400；$n\le8$、短时间片保持 40/20；见 §5.2 |
 | P0 | 松散度 $\chi$ 与分类/批量跳移 | 论文3 §d、§e | 跳移选错对象、每次只移动一个圆，难以改变大 $n$ 的接触图 | **已实现**：$V_1$ 保留完整候选，$V_2$ 按半径降序贪心筛互不重叠；加入 $\chi_i$、A/B/F/I/R 源类别、A/B/I 目的类别、$\lambda$ 与整批配对、双次协议；见 §5.3 |
-| P1 | L-BFGS 化的 SUMT 容器调整 + 邻接表 | 论文1 §4.5 算法5；论文2 §3.5 算法4、§3.2 | 大 $n$ 下稠密 LM/QR 的 $O(n^3)$ 成本过高 | A 的 `fit::minimizeAugmented` 仍是稠密 LM，`exactMaxCircles=40`；B 的两阶段 L-BFGS 只用于固定尺度 C |
-| P1 | 自适应接触阈值 | 论文3 §b | 固定小阈值可能让接触图断开，漏掉可用 void | `findVoids` 使用固定 `contactTol=1e-6`；没有按 $|V_1|\approx2N$ 调节阈值 |
+| P1 | L-BFGS 化的 SUMT 容器调整 + 邻接表 | 论文1 §4.5 算法5；论文2 §3.5 算法4、§3.2 | 大 $n$ 下稠密 LM/QR 的 $O(n^3)$ 成本过高 | **已实现**：`fit::minimizeAugmentedRound` 用全圆对粗阶段 + `d_cut=4s` 邻接表细阶段 L-BFGS 求解 SUMT；表外重叠时重建邻接表并回退全圆对，L-BFGS 路径不再受 `exactMaxCircles=40` 限制；见 §6.1 |
+| P1 | 自适应接触阈值 | 论文3 §b | 固定小阈值可能让接触图断开，漏掉可用 void | **已实现**：`moves::chooseContactTolerance` 从 `contactTol` 起按 $|V_1|\approx2N$ 的带内目标逐级放大阈值，V1、接触图、交换/循环移位共用同一阈值；见 §6.2 |
 | P2 | RSA/随机装填初始化 | 论文2 §3.3；论文3 §f | 大 $n$ 需要多样性更高的起点 | 主起点是单行布局；随机重启已用 `restartLayout` 按半径降序随机采样（RSA 式，放置失败降低尺度，兜底行布局），但缺少独立的多起点 RSA/随机装填候选 |
 | P2 | Hager–Zhang 线搜索与邻接表维护 | 论文1 §4.2；论文2 §3.2 | 高精度 L-BFGS 在病态接触面上更稳；邻接表可能漏掉后期新接触 | 当前独立 L-BFGS 使用 Armijo；B 在细阶段后检查全量能量，发现表外重叠时回退到全圆对优化。基于位移重建邻接表仍是后续方案 |
 
@@ -146,7 +146,7 @@ $$\phi=\pi s^2\sum_i a_i^2.$$
 
 ## 5. P0 落地（2026-12-17）
 
-三个 P0 均已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。上面的 §1–§4 保留调研时的缺口和优先级，本节记录实际口径；P1/P2 项目没有改动。
+三个 P0 均已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。上面的 §1–§4 保留调研时的缺口和优先级，本节记录实际口径；P0 落地时 P1/P2 项目没有改动（P1 随后在 §6 落地）。
 
 ### 5.1 外层多起点与每次成功后的容器调整
 
@@ -259,3 +259,71 @@ $n=9..15$ 的命中数仍为 1，只是命中实例从 n9i 换成 n9s；n9i、n1
 
 上面的单种子对照只说明「P0 全开」的整体效果，不能把收益分摊到三个机制。后续的同种子重复、逐机制消融设计（版本、40 个实例的分层面板、重复次数、指标与判定口径）见
 [alg1-p0-ablation-plan.md](alg1-p0-ablation-plan.md)。
+
+## 6. P1 落地（2026-12-18）
+
+两项 P1 已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。本次只实现 P1：
+P2 的 Hager–Zhang 线搜索（当前 L-BFGS 仍用 Armijo 回溯）、独立 RSA 多起点和独立的邻接表
+维护策略仍按 §1 列为后续工作。细阶段的“表外重叠重建邻接表”已作为邻接表安全性检查落地。
+
+### 6.1 L-BFGS 化的 SUMT 与邻接表
+
+- `fit::augmentedHalfValueAndGradient` 计算
+  $\tfrac12(1/(\lambda s^2)+E)$ 及其解析梯度 $J^\mathsf{T}r$，与旧 LM 的梯度停止口径一致；
+  邻接表模式只遍历 `neighbors[i]`（$j<i$），四面墙与容器拉项始终保留。
+- `fit::minimizeAugmentedLbfgs` 实现带 Armijo 回溯的 L-BFGS（记忆 8，梯度容差
+  `sumtGradTol=1e-13`，曲率守卫 `sy > 1e-24·sqrt(ss·yy)`）。L-BFGS 使用独立迭代上限
+  `sumtLbfgsIter=400`（不再复用为稠密 LM 准备的 `sumtInnerIter=60`）；`sumtInnerIter` 仍只作
+  LM 路径的保险丝。
+- L-BFGS 历史由 `fit::SumtLbfgsHistory` 跨 SUMT 的 $\lambda$ 轮保留，作为 warm start
+  （`useSumtLbfgsWarmStart=true`；关闭时每轮清空）。曲率守卫失败、细阶段发现表外重叠重建邻接表
+  时清空历史；关闭 warm start 可用 `useSumtLbfgsWarmStart=false` 做 A/B。曾观测到 60 步上限使
+  中间 $\lambda$ 轮次未收敛、n7i/n8i 停在 $10^{-7}$ 相对误差的 near-miss，此改动用于修复该精度
+  退化。
+- `fit::minimizeAugmentedRound` 每个 SUMT 罚因子轮次执行：先用全圆对跑最多
+  `sumtCoarseIter=8` 次粗阶段 L-BFGS，再以 `sumtDCut * s` 建立邻接表（默认 `4.0`；
+  任意重叠满足 $\mathrm{dist}<2s$，故有 2 倍几何余量）跑细阶段 L-BFGS；细阶段结束后
+  用全圆对重算能量，若发现表外重叠则重建邻接表并重跑，最多 `sumtAdjRebuildLimit=2` 次，
+  仍不匹配则回退全圆对 L-BFGS。最终布局仍经过全量 `capScale`、`solveContacts`（$n\le
+  \texttt{contactMaxCircles}=128$ 时）与 `verify` 复核。
+- `useSumtLbfgs=true` 时，`exactPolish` 深 SUMT 的规模门限改用 `sumtLbfgsMaxCircles=0`
+  （不额外限制），因此 $n>40$ 也能做深 SUMT；`useSumtLbfgs=false` 保留原稠密 LM 和
+  `exactMaxCircles=40` 行为，便于同种子 A/B。
+
+### 6.2 自适应接触阈值
+
+- `moves::chooseContactTolerance` 从 `contactTol=1e-6` 开始调用 `findVoids`；
+  以 $|V_1|$ 除以 $n$ 的目标 `contactVoidTarget=2.0` 为粗略参考，接受带
+  `contactVoidBand=0.25`（即 $[1.5n,2.5n]$）。若 $|V_1|$ 偏小，则按
+  `contactTolFactor=10` 逐级放大，最多 `contactTolMaxTries=5` 次且不超过
+  `contactTolMax=1e-2`；若放大后超过上界则返回已评估候选中离目标最近者。
+- `buildJumpField` 用同一返回阈值同时构建 $V_1$、`ContactInfo`（$\chi$、源/目的分类）；
+  `swapCircles` 与 `cyclicShift` 也使用该阈值重建接触图。`fit::solveContacts` 的
+  `contactTol` 属于精修方程活跃集，与 void 接触图阈值分开，未随本开关改变。
+
+主要新增参数（均在 `common::Params`）：`useSumtLbfgs`、`useSumtAdjacency`、
+`sumtCoarseIter`、`sumtLbfgsIter`、`useSumtLbfgsWarmStart`、`sumtDCut`、
+`sumtAdjRebuildLimit`、`sumtLbfgsMaxCircles`、`contactMaxCircles`、
+`useAdaptiveContactTol`、`contactTolMax`、`contactTolFactor`、`contactTolMaxTries`、
+`contactVoidTarget`、`contactVoidBand`。
+
+### 6.3 冒烟测试（单种子，非统计验收）
+
+本地 `g++ 13.2.0 -std=c++17 -O2 -Wall -Wextra` 编译，求解器源码无新增告警。运行前需把
+`D:\mingw64\bin` 置于 `PATH` 最前，否则 Windows 下可能加载到 Git 自带 MinGW 的旧运行时 DLL。
+
+- **等级 0 回归**：seed `108749336`，`--levels 0 --repeat 5 --no-gate --jobs 4`，
+  4 个实例共 20/20 次可行且全部命中（`found` 与基准差在 $2.4\times10^{-11}$～
+  $4.9\times10^{-11}$ 量级），与改动前单次结果同量级。
+- **等级 1 子集**：seed `108749336`，`--levels 1 --repeat 1 --jobs 3`，实例
+  `n7s/n8i/n9s/n9i/n10s/n11i` 共 6/6 可行；P1 版总得分 5.9795，改动前 P0 版 5.9776
+  （单次运行，随机路径已分叉，仅作不崩溃/可行/量级检查）。
+- **大 $n$ 路径**：seed `108749336`，`--levels 2 --repeat 1 --timeout 10 --jobs 3`，
+  `n41s/n50s/n50i/n100s/n100i` 共 5/5 可行；P1 版总得分 4.8211、P0 版 4.8110，
+  5 个实例的 `found` 均不劣于 P0，验证了 $n>40$ 深 SUMT 的 L-BFGS 路径可运行。
+- **2026-12-18 迭代上限 + warm start 后复测**：等级 0（seed `108749336`，`--repeat 5`）
+  20/20 命中；等级 1 配对子集 `n7i/n8i/n9i/n9s`（seed `502523406`，`--repeat 5`）
+  与修复前同一进程种子对比，单次命中 0/20 → 7/20（n7i 0→2、n8i 0→4、n9s 0→1、n9i 仍 0），
+  其中 n7i/n8i 的 direct 单次结果恢复到官方 $10^{-10}$ 精度；n9i/n9s 仍受随机轨迹/盆地影响，
+  平均差距并非单调改善（0.1261→0.2898 pp），需更大规模同种子配对验证。大 $n$ 子集
+  （`n41s/n50s/n50i/n100s/n100i`，timeout 10 s）5/5 可行，总分 4.8130，无异常耗时。
