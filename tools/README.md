@@ -71,6 +71,36 @@ level  instance  runs  feasible  found  known  gap  score   ms
    使用 `--jobs > 1`。其他问题的通用 Tester 若未做同类保护，仍建议 `--jobs 1`，或让每个分片使用独立的
    可执行文件与日志（`run_fulltest.py --jobs` 采用后者）。
 
+## alg1 P0 消融实验（lab1）
+
+设计、判据和结果见 [P0 消融实验计划](../docs/alg1-p0-ablation-plan.md)、
+[V0–V3 主实验结果](../docs/alg1-p0-ablation-results.md)、
+[AC（Full−P0-2）留一结果](../docs/alg1-p0-ablation-ac-results.md)。
+五版原始日志（V0–V3、AC）归档在 [alg1-p0-data](../docs/alg1-p0-data/README.md)，分析脚本从该只读归档读取，不依赖忽略目录中是否还留有日志。
+
+| 文件 | 作用 |
+| --- | --- |
+| `run_lab1.bat` | 依次检出并强制重编译 `lab1-V0`、`lab1-V1`、`lab1-V2`、`lab1-V3`，按计划 K 重复跑完整 40 实例主面板（seed 20261217，`--job 3`）；日志归档到 `Results/lab1/lab1-V*/run.log` |
+| `run_lab1-AC.bat` | 只跑留一版本 `lab1-AC`（保留 P0-1、P0-3，关闭 P0-2），同种子、同重复、同超时；日志归档到 `Results/lab1/lab1-AC/run.log` |
+| `analyze_lab1.py` | 读 `docs/alg1-p0-data/lab1-V0..V3/run.log`，写 `Results/lab1/analysis/` 的逐次表、分层/实例汇总、配对聚类 bootstrap 与预注册主比较 |
+| `analyze_ac.py` | 在上述基础上增读 AC，写 `Results/lab1/analysis_ac/` 的 AC 对比、五版 best-of-K、类型/规模带分层与 P0-2×P0-3 交互估计；不覆盖原主分析文件 |
+
+从仓库根执行：
+
+```cmd
+rem 只检查分支、层过滤、种子与计划次数
+tools\run_lab1.bat --dry-run
+rem 约 6h40m（3 并发的理想墙钟）
+tools\run_lab1.bat
+rem 同理预演 AC
+tools\run_lab1-AC.bat --dry-run
+rem 约 1h40m
+tools\run_lab1-AC.bat
+```
+
+- 两个批处理要求本地有对应 `lab1-*` 分支、工作区无已跟踪改动；开始前保存当前分支，结束或失败都会恢复。它们**不提交**，并会先删除自己版本的旧 `Submission/<exe>/run.log` 再重跑。每次 `npbench run` 都用 `--keep-log`，四层按 L0(5)/L1(10)/B(5)/T(3) 追加成同一份日志，逐层核对累计行数 `20/200/250/274`。运行期日志仍属 `.gitignore` 的 `Results/`，只有经验证后才归档到本目录的 docs 数据。
+- `analyze_lab1.py`、`analyze_ac.py` 需要 **numpy 和 pandas**（`analyze_ac.py` 从同目录加载 `analyze_lab1.py`）；默认 `python` 缺库时用本机带这两库的解释器显式运行。输出 CSV/JSON 是派生文件、仍被 `.gitignore` 忽略，可随时由归档日志重建；两份 `docs/alg1-p0-ablation-*.md` 保存关键结果表和判定。若 `Results/PackUnequalCircleInSquare/pucs_lab1_*.json` 仍在，会附带重建墙钟表；不在时跳过墙钟派生文件，核心指标不受影响。
+
 ## 扩展到其他问题
 
 脚本对问题只依赖三项约定：源文件在 `Src/`、算例列表在 `Data/0.Baseline.txt`、日志列位置固定。

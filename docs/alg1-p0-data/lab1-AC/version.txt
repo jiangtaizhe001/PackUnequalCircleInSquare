@@ -1,0 +1,4 @@
+branch=lab1-AC
+commit=4d7128f
+seed=20261217
+jobs=3

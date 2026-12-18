@@ -63,6 +63,8 @@ artifacts/
 *.tmp
 *.tmp_proj
 *.log
+# Curated raw logs archived as experimental evidence (generated logs stay ignored).
+!docs/alg1-p0-data/*/run.log
 *.vspscc
 *.vssscc
 .builds

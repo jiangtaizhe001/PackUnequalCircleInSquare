@@ -1,0 +1,4 @@
+branch=lab1-V2
+commit=5ade2b3
+seed=20261217
+jobs=3
