@@ -164,8 +164,8 @@ struct Params {
 	int contactMaxCircles = 128; // dense contact-equation solve is skipped above this n (0: no cap).
 	Coord contactTol;          // absolute gap below which a constraint counts as active.
 	int contactIter;           // damped Newton iterations of the contact solve.
-	bool useAdaptiveContactTol = false; // P1: choose the moves contact threshold from |V1|.
-	Coord contactTolMax = 1e-2; // upper bound of the adaptive threshold ladder.
+	bool useAdaptiveContactTol = true; // P1: choose the moves contact threshold from |V1|.
+	Coord contactTolMax = 1e-3; // P1 measurement candidate cap (was 1e-2; see docs/alg1-p1-contact-tol-results.md).
 	Coord contactTolFactor = 10.0; // geometric step of the adaptive threshold ladder.
 	int contactTolMaxTries = 5; // maximum ladder increments after the base contactTol.
 	Coord contactVoidTarget = 2.0; // target |V1| / n (paper 3 section b reference).

@@ -300,6 +300,9 @@ P2 的 Hager–Zhang 线搜索（当前 L-BFGS 仍用 Armijo 回溯）、独立 
 - `buildJumpField` 用同一返回阈值同时构建 $V_1$、`ContactInfo`（$\chi$、源/目的分类）；
   `swapCircles` 与 `cyclicShift` 也使用该阈值重建接触图。`fit::solveContacts` 的
   `contactTol` 属于精修方程活跃集，与 void 接触图阈值分开，未随本开关改变。
+  自适应阈值的诊断、参数扫描和标定验证计划见
+  [alg1-p1-contact-tol-plan.md](alg1-p1-contact-tol-plan.md)，已执行结果见
+  [alg1-p1-contact-tol-results.md](alg1-p1-contact-tol-results.md)（测得候选 `contactTolMax=1e-3`）。
 
 主要新增参数（均在 `common::Params`）：`useSumtLbfgs`、`useSumtAdjacency`、
 `sumtCoarseIter`、`sumtLbfgsIter`、`useSumtLbfgsWarmStart`、`sumtDCut`、

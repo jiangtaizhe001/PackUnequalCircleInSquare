@@ -65,6 +65,7 @@ artifacts/
 *.log
 # Curated raw logs archived as experimental evidence (generated logs stay ignored).
 !docs/alg1-p0-data/*/run.log
+!docs/alg1-p1-contact-tol-data/*/run.log
 *.vspscc
 *.vssscc
 .builds

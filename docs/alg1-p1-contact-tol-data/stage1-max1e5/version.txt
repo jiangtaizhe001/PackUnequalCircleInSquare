@@ -1,0 +1,11 @@
+branch=master
+commit=1a434d4
+variant=stage1-max1e5
+panel=stage1-core6
+instances=6
+repeat=5
+timeout=baseline
+seed=20261217
+jobs=2
+base_params=useSumtLbfgs=true; useSumtAdjacency=true; useSumtLbfgsWarmStart=true; sumtLbfgsIter=400; contactTol=1e-6;
+variant_params=useAdaptiveContactTol=true; contactTolMax=1e-5; contactVoidTarget=2.0; contactVoidBand=0.25
