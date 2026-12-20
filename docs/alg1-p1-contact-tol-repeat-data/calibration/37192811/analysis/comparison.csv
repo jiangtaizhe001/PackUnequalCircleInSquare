@@ -1,0 +1,5 @@
+stage,metric,seed_group,scope,value,n_instances,screen_rounds
+calibration,calib_panel_best5_A_vs_F_pp,37192811,all,-0.047742,8,2
+calibration,calib_panel_best5_mean_pp,37192811,all,-0.047742,8,2
+calibration,calib_panel_best5_sd_pp,37192811,all,0.085762,8,2
+calibration,calib_panel_best5_range_pp,37192811,all,0.199870,8,2

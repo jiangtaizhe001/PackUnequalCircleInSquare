@@ -1,0 +1,62 @@
+{
+  "stage": "stage2",
+  "analysis": "stage2",
+  "seed": 37192743,
+  "repeat": 5,
+  "timeout": 25,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n20s.txt",
+    "n20i.txt",
+    "n28s.txt",
+    "n28i.txt",
+    "n36s.txt",
+    "n36i.txt",
+    "n44s.txt",
+    "n44i.txt",
+    "n52s.txt",
+    "n52i.txt",
+    "n72s.txt",
+    "n72i.txt",
+    "n88s.txt",
+    "n88i.txt",
+    "n96s.txt",
+    "n96i.txt"
+  ],
+  "variants": [
+    {
+      "label": "F",
+      "family": "F",
+      "desc": "fixed 1e-6",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "family": "A",
+      "desc": "adaptive absolute 1e-3",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    },
+    {
+      "label": "R24k008",
+      "family": "R",
+      "desc": "R(T=24,k=0.008)",
+      "T": 24,
+      "tiers": 1,
+      "coeff": 0.008,
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactAdaptiveMinCircles": 24,
+        "contactRelativeSplit": 0,
+        "contactTolRelMax": 0.008,
+        "contactTolRelMaxLarge": 0.0
+      }
+    }
+  ]
+}

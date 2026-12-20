@@ -1,0 +1,3 @@
+stage,seed,status,reason
+stage3,"37192744,37192745",not_run,"stage2 candidate R(T=24,k=0.008) did not improve both F and A (G5 vs F -0.0899pp, vs A -0.1111pp); plan stop rule"
+stage4,37192746,not_run,stopped after stage2 per plan

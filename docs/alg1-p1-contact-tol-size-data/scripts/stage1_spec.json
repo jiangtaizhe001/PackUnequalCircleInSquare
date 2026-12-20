@@ -1,0 +1,90 @@
+{
+  "stage": "stage1",
+  "seed": 37192742,
+  "repeat": 5,
+  "timeout": 25,
+  "instances": [
+    "n12s.txt",
+    "n12i.txt",
+    "n16s.txt",
+    "n16i.txt",
+    "n24s.txt",
+    "n24i.txt",
+    "n32s.txt",
+    "n32i.txt",
+    "n40s.txt",
+    "n40i.txt",
+    "n50s.txt",
+    "n50i.txt",
+    "n56s.txt",
+    "n56i.txt",
+    "n64s.txt",
+    "n64i.txt",
+    "n80s.txt",
+    "n80i.txt",
+    "n100s.txt",
+    "n100i.txt"
+  ],
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    },
+    {
+      "label": "A2",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002
+      }
+    },
+    {
+      "label": "R001",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactTolRelMax": 0.001
+      }
+    },
+    {
+      "label": "R002",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactTolRelMax": 0.002
+      }
+    },
+    {
+      "label": "R004",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactTolRelMax": 0.004
+      }
+    },
+    {
+      "label": "R008",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactTolRelMax": 0.008
+      }
+    },
+    {
+      "label": "R016",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactTolRelMax": 0.016
+      }
+    }
+  ]
+}

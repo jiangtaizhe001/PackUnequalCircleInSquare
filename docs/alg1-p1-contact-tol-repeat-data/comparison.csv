@@ -1,0 +1,41 @@
+stage,comparison,scope,group,type,n,G5_pp,G1_pp,CI95_lo,CI95_hi,note
+calibration,A_vs_F_panel_best5,all,37192811,all,all,-0.086423,,,,round 1
+calibration,A_vs_F_panel_best5,all,37192811,all,all,0.062902,,,,round 2
+calibration,A_vs_F_panel_best5,all,37192811,all,all,-0.100640,,,,round 3
+calibration,A_vs_F_panel_best5,all,37192811,all,all,-0.136968,,,,round 4
+calibration,A_vs_F_panel_best5,all,37192811,all,all,0.022419,,,,round 5
+calibration,A_vs_F_panel_best5,summary,37192811,all,all,-0.047742,,,,mean over 5 rounds; sd=0.085762pp; range=0.199870pp; screen_rounds=2
+screening,R_vs_F,all,all,all,all,-0.013518,0.005574,,,G1=paired single-run
+screening,R_vs_F,enabled,all,all,all,-0.004029,0.009425,,,G1=paired single-run
+screening,R_vs_F,disabled,all,all,all,-0.046730,-0.007907,,,G1=paired single-run
+screening,R_vs_F,all,all,all,all,,,-0.057080,0.038132,95% CI by circle-count cluster bootstrap (fixed analysis seed 37192819)
+screening,R_vs_F,all,37192812,all,all,0.005322,,-0.115795,0.130095,per seed group
+screening,R_vs_F,all,37192813,all,all,-0.032359,,-0.118157,0.040709,per seed group
+screening,R_vs_F,all,all,i,all,-0.025130,,,,per type
+screening,R_vs_F,all,all,s,all,-0.001906,,,,per type
+screening,R_vs_F,all,all,all,13,0.006741,,,,per n
+screening,R_vs_F,all,all,all,20,-0.100200,,,,per n
+screening,R_vs_F,all,all,all,28,0.153888,,,,per n
+screening,R_vs_F,all,all,all,36,-0.074195,,,,per n
+screening,R_vs_F,all,all,all,44,-0.071341,,,,per n
+screening,R_vs_F,all,all,all,52,-0.066322,,,,per n
+screening,R_vs_F,all,all,all,72,-0.009178,,,,per n
+screening,R_vs_F,all,all,all,88,0.002701,,,,per n
+screening,R_vs_F,all,all,all,96,0.036242,,,,per n
+screening,R_vs_A,all,all,all,all,0.007462,0.006434,,,G1=paired single-run
+screening,R_vs_A,enabled,all,all,all,0.009891,0.004714,,,G1=paired single-run
+screening,R_vs_A,disabled,all,all,all,-0.001038,0.012454,,,G1=paired single-run
+screening,R_vs_A,all,all,all,all,,,-0.039831,0.059983,95% CI by circle-count cluster bootstrap (fixed analysis seed 37192819)
+screening,R_vs_A,all,37192812,all,all,0.018843,,-0.061156,0.121830,per seed group
+screening,R_vs_A,all,37192813,all,all,-0.003918,,-0.038431,0.029014,per seed group
+screening,R_vs_A,all,all,i,all,0.039945,,,,per type
+screening,R_vs_A,all,all,s,all,-0.025020,,,,per type
+screening,R_vs_A,all,all,all,13,0.035327,,,,per n
+screening,R_vs_A,all,all,all,20,-0.037403,,,,per n
+screening,R_vs_A,all,all,all,28,0.058145,,,,per n
+screening,R_vs_A,all,all,all,36,-0.054304,,,,per n
+screening,R_vs_A,all,all,all,44,0.043908,,,,per n
+screening,R_vs_A,all,all,all,52,-0.063163,,,,per n
+screening,R_vs_A,all,all,all,72,0.015334,,,,per n
+screening,R_vs_A,all,all,all,88,-0.099041,,,,per n
+screening,R_vs_A,all,all,all,96,0.168359,,,,per n

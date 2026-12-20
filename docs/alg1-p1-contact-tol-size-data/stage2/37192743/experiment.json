@@ -1,0 +1,58 @@
+{
+  "stage": "stage2",
+  "base_seed": 37192743,
+  "derived_seeds": [
+    585278517,
+    585278518,
+    585278519,
+    585278520,
+    585278521
+  ],
+  "repeat": 5,
+  "jobs": 3,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n20s.txt",
+    "n20i.txt",
+    "n28s.txt",
+    "n28i.txt",
+    "n36s.txt",
+    "n36i.txt",
+    "n44s.txt",
+    "n44i.txt",
+    "n52s.txt",
+    "n52i.txt",
+    "n72s.txt",
+    "n72i.txt",
+    "n88s.txt",
+    "n88i.txt",
+    "n96s.txt",
+    "n96i.txt"
+  ],
+  "timeout_override": 25,
+  "variants": {
+    "F": {
+      "useAdaptiveContactTol": false
+    },
+    "A": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.001
+    },
+    "R24k008": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactAdaptiveMinCircles": 24,
+      "contactRelativeSplit": 0,
+      "contactTolRelMax": 0.008,
+      "contactTolRelMaxLarge": 0.0
+    }
+  },
+  "expected_rows_per_variant": 90,
+  "compiler": "g++.EXE (MinGW-W64 x86_64-ucrt-mcf-seh, built by Brecht Sanders) 13.2.0",
+  "source_sha256": "a41f6fd166b65fdd14795fd4dcc08cc5f2dd96b26598fa5eb1778f83bdaf98a4",
+  "started": "2026-12-20 01:54:16",
+  "source_files": {},
+  "finished": "2026-12-20 02:31:46",
+  "wall_time_s": 2250.02
+}

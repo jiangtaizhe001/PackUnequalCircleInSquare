@@ -1,0 +1,60 @@
+{
+  "stage": "screening",
+  "seed_group": 37192813,
+  "derived_seeds": [
+    655278727,
+    655278728,
+    655278729,
+    655278730,
+    655278731
+  ],
+  "rounds": 2,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n20s.txt",
+    "n20i.txt",
+    "n28s.txt",
+    "n28i.txt",
+    "n36s.txt",
+    "n36i.txt",
+    "n44s.txt",
+    "n44i.txt",
+    "n52s.txt",
+    "n52i.txt",
+    "n72s.txt",
+    "n72i.txt",
+    "n88s.txt",
+    "n88i.txt",
+    "n96s.txt",
+    "n96i.txt"
+  ],
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    },
+    {
+      "label": "R",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactAdaptiveMinCircles": 24,
+        "contactRelativeSplit": 0,
+        "contactTolRelMax": 0.008,
+        "contactTolRelMaxLarge": 0.0
+      }
+    }
+  ],
+  "jobs": 3,
+  "timeout_override": 25
+}

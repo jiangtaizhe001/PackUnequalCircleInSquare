@@ -1,0 +1,168 @@
+{
+  "stage": "screening",
+  "seed_group": 37192812,
+  "derived_seeds": [
+    654278724,
+    654278725,
+    654278726,
+    654278727,
+    654278728
+  ],
+  "rounds": 2,
+  "jobs": 3,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n20s.txt",
+    "n20i.txt",
+    "n28s.txt",
+    "n28i.txt",
+    "n36s.txt",
+    "n36i.txt",
+    "n44s.txt",
+    "n44i.txt",
+    "n52s.txt",
+    "n52i.txt",
+    "n72s.txt",
+    "n72i.txt",
+    "n88s.txt",
+    "n88i.txt",
+    "n96s.txt",
+    "n96i.txt"
+  ],
+  "timeout_override": 25,
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    },
+    {
+      "label": "R",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.002,
+        "contactAdaptiveMinCircles": 24,
+        "contactRelativeSplit": 0,
+        "contactTolRelMax": 0.008,
+        "contactTolRelMaxLarge": 0.0
+      }
+    }
+  ],
+  "compiler": "g++.EXE (MinGW-W64 x86_64-ucrt-mcf-seh, built by Brecht Sanders) 13.2.0",
+  "source_sha256": "a41f6fd166b65fdd14795fd4dcc08cc5f2dd96b26598fa5eb1778f83bdaf98a4",
+  "binary_sha256": {
+    "F": "5a1b241c1c9e28b55d359007b16ad75a640e72f10c343f4af717a2eebb12e98b",
+    "A": "a7509b88731c1c5696a414a0a1a0847df0c568005fbc2770b2061195321254e8",
+    "R": "b582967e9616043205a337e1b2773d21796e4e312dfbfb6a476eb1b012603b93"
+  },
+  "started": "2026-12-20 12:02:25",
+  "cpu_count": 8,
+  "runs_per_round": 270,
+  "rounds_meta": [
+    {
+      "stage": "screening",
+      "seed_group": 37192812,
+      "round": 1,
+      "started": "2026-12-20 12:02:26",
+      "finished": "2026-12-20 12:39:57",
+      "wall_time_s": 2251.48,
+      "cpu_load_before": 40.0,
+      "cpu_load_after": 34.0,
+      "tasks": 270,
+      "retried": 0,
+      "instance_order": [
+        "n36s.txt",
+        "n20i.txt",
+        "n20s.txt",
+        "n13i.txt",
+        "n44i.txt",
+        "n28s.txt",
+        "n88s.txt",
+        "n72i.txt",
+        "n52i.txt",
+        "n88i.txt",
+        "n96i.txt",
+        "n13s.txt",
+        "n96s.txt",
+        "n28i.txt",
+        "n36i.txt",
+        "n72s.txt",
+        "n52s.txt",
+        "n44s.txt"
+      ],
+      "seed_order": [
+        654278726,
+        654278728,
+        654278724,
+        654278727,
+        654278725
+      ],
+      "variant_order": [
+        "F",
+        "A",
+        "R"
+      ],
+      "ok_rows": 270
+    },
+    {
+      "stage": "screening",
+      "seed_group": 37192812,
+      "round": 2,
+      "started": "2026-12-20 12:39:59",
+      "finished": "2026-12-20 13:17:30",
+      "wall_time_s": 2251.46,
+      "cpu_load_before": 29.0,
+      "cpu_load_after": 46.0,
+      "tasks": 270,
+      "retried": 0,
+      "instance_order": [
+        "n20i.txt",
+        "n52i.txt",
+        "n20s.txt",
+        "n44s.txt",
+        "n88s.txt",
+        "n36s.txt",
+        "n13s.txt",
+        "n88i.txt",
+        "n28s.txt",
+        "n96i.txt",
+        "n13i.txt",
+        "n52s.txt",
+        "n72i.txt",
+        "n28i.txt",
+        "n96s.txt",
+        "n36i.txt",
+        "n44i.txt",
+        "n72s.txt"
+      ],
+      "seed_order": [
+        654278728,
+        654278727,
+        654278725,
+        654278726,
+        654278724
+      ],
+      "variant_order": [
+        "A",
+        "R",
+        "F"
+      ],
+      "ok_rows": 270
+    }
+  ],
+  "finished": "2026-12-20 13:17:30",
+  "wall_time_s": 4505.73,
+  "ok_records": 540,
+  "status_counts": {
+    "ok": 540
+  }
+}

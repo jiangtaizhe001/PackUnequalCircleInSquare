@@ -164,12 +164,16 @@ struct Params {
 	int contactMaxCircles = 128; // dense contact-equation solve is skipped above this n (0: no cap).
 	Coord contactTol;          // absolute gap below which a constraint counts as active.
 	int contactIter;           // damped Newton iterations of the contact solve.
-	bool useAdaptiveContactTol = true; // P1: choose the moves contact threshold from |V1|.
+	bool useAdaptiveContactTol = false; // P1 experiment switch; disabled by default after no reproducible gain (docs/alg1-p1-contact-tol-repeat-results.md).
 	Coord contactTolMax = 1e-3; // P1 measurement candidate cap (was 1e-2; see docs/alg1-p1-contact-tol-results.md).
 	Coord contactTolFactor = 10.0; // geometric step of the adaptive threshold ladder.
 	int contactTolMaxTries = 5; // maximum ladder increments after the base contactTol.
 	Coord contactVoidTarget = 2.0; // target |V1| / n (paper 3 section b reference).
 	Coord contactVoidBand = 0.25; // accepted relative band around the target |V1|.
+	int contactAdaptiveMinCircles = 0; // experiment-only: enable adaptive threshold only for n >= this (inclusive; 0 = all).
+	int contactRelativeSplit = 0; // experiment-only: second relative-cap tier starts at n >= this (inclusive; 0 = single tier).
+	Coord contactTolRelMax = 0.0; // experiment-only: relative cap coefficient of the first tier (0 = use absolute contactTolMax).
+	Coord contactTolRelMaxLarge = 0.0; // experiment-only: relative cap coefficient of the second tier (when split > 0).
 	Coord swapRadiusTol = 0.25; // swap only circles whose normalised radii differ by at most this.
 	Coord moveLossTol = 0.15;   // a discrete move must keep capScale >= (1-loss)*current.s.
 	int chainLimit = 5;         // longest contact chain rotated by the cyclic shift.
@@ -189,6 +193,33 @@ struct Params {
 		reportSink(1e-13), sumtLambdaInit(1e6), sumtLambdaFactor(10.0), sumtRounds(10),
 		sumtInnerIter(60), sumtGradTol(1e-13), exactMaxCircles(40), contactTol(1e-6), contactIter(6) {}
 };
+
+// Reject negative or non-finite contact-threshold coefficients and invalid tier settings.
+inline bool isValidContactParams(const Params& pr) {
+	if (!std::isfinite(pr.contactTol) || !(pr.contactTol > 0.0)) { return false; }
+	if (!std::isfinite(pr.contactTolMax) || pr.contactTolMax < 0.0) { return false; }
+	if (!std::isfinite(pr.contactTolFactor) || !(pr.contactTolFactor > 1.0)) { return false; }
+	if (pr.contactTolMaxTries < 0) { return false; }
+	if (pr.contactAdaptiveMinCircles < 0) { return false; }
+	if (!std::isfinite(pr.contactTolRelMax) || pr.contactTolRelMax < 0.0) { return false; }
+	if (!std::isfinite(pr.contactTolRelMaxLarge) || pr.contactTolRelMaxLarge < 0.0) { return false; }
+	if (pr.contactRelativeSplit < 0) { return false; }
+	if (pr.contactRelativeSplit > 0) {
+		if (!(pr.contactTolRelMaxLarge > 0.0)) { return false; }
+		if (pr.contactRelativeSplit <= pr.contactAdaptiveMinCircles) { return false; }
+	}
+	return true;
+}
+
+// Choose the size tier once per solve and write the effective switch and relative coefficient back.
+inline void resolveContactStrategy(int circleNum, Params& pr) {
+	if (!pr.useAdaptiveContactTol || circleNum < pr.contactAdaptiveMinCircles) {
+		pr.useAdaptiveContactTol = false;
+	} else if (pr.contactRelativeSplit > 0 && circleNum >= pr.contactRelativeSplit) {
+		pr.contactTolRelMax = pr.contactTolRelMaxLarge;
+	}
+	pr.contactRelativeSplit = 0;
+}
 
 } // namespace common
 
@@ -1095,15 +1126,26 @@ ContactTolChoice chooseContactTolerance(const common::Layout& lay, const std::ve
 {
 	ContactTolChoice best;
 	best.tol = pr.contactTol;
-	if (!pr.useAdaptiveContactTol || a.empty()) {
+	const int n = static_cast<int>(a.size());
+	if (!pr.useAdaptiveContactTol || n < pr.contactAdaptiveMinCircles || a.empty()
+		|| !(lay.s > 0.0) || !std::isfinite(lay.s)) {
 		findVoids(lay, a, sGeo, best.tol, best.v1, restMilliSec);
 		return best;
 	}
-	const Coord target = common::max2(1.0, pr.contactVoidTarget * static_cast<Coord>(a.size()));
+	const Coord k = (pr.contactRelativeSplit > 0 && n >= pr.contactRelativeSplit)
+		? pr.contactTolRelMaxLarge : pr.contactTolRelMax;
+	Coord cap = common::max2(pr.contactTol, pr.contactTolMax);
+	if (k > 0.0) {
+		const Coord relCap = k * lay.s;
+		if (std::isfinite(relCap)) {
+			const Coord absCap = common::max2(pr.contactTol, pr.contactTolMax);
+			cap = common::max2(pr.contactTol, common::min2(absCap, relCap));
+		}
+	}
+	const Coord target = common::max2(1.0, pr.contactVoidTarget * static_cast<Coord>(n));
 	const Coord band = common::max2(0.0, common::min2(1.0, pr.contactVoidBand));
 	const Coord low = target * (1.0 - band);
 	const Coord high = target * (1.0 + band);
-	const Coord maxTol = common::max2(pr.contactTol, pr.contactTolMax);
 	const Coord factor = (pr.contactTolFactor > 1.0) ? pr.contactTolFactor : 10.0;
 	const int maxTries = common::max2(0, pr.contactTolMaxTries);
 	Coord tol = pr.contactTol;
@@ -1119,8 +1161,8 @@ ContactTolChoice chooseContactTolerance(const common::Layout& lay, const std::ve
 			best.v1.swap(v1);
 		}
 		if (count >= low && count <= high) { return best; }
-		if (count > high || tol >= maxTol) { break; }
-		tol = common::min2(maxTol, tol * factor);
+		if (count > high || tol >= cap) { break; }
+		tol = common::min2(cap, tol * factor);
 		if (!(tol > best.tol)) { break; }
 	}
 	return best;
@@ -3134,6 +3176,8 @@ void solve(const PackUnequalCircleInSquare& pucs, ReportNewOptima reportNewOptim
 	}
 
 	common::Params pr;
+	if (!common::isValidContactParams(pr)) { return; }
+	common::resolveContactStrategy(n, pr);
 	common::Rng rng(seed);
 
 	auto verify = [&](const common::Layout& layout, CenterCoords& output) {

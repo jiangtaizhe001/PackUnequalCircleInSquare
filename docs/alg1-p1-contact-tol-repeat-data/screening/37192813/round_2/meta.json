@@ -1,0 +1,45 @@
+{
+  "stage": "screening",
+  "seed_group": 37192813,
+  "round": 2,
+  "started": "2026-12-20 13:55:05",
+  "finished": "2026-12-20 14:32:37",
+  "wall_time_s": 2251.67,
+  "cpu_load_before": 39.0,
+  "cpu_load_after": 39.0,
+  "tasks": 270,
+  "retried": 0,
+  "instance_order": [
+    "n36i.txt",
+    "n13s.txt",
+    "n28i.txt",
+    "n36s.txt",
+    "n28s.txt",
+    "n96s.txt",
+    "n20i.txt",
+    "n44s.txt",
+    "n72i.txt",
+    "n96i.txt",
+    "n52s.txt",
+    "n20s.txt",
+    "n44i.txt",
+    "n13i.txt",
+    "n52i.txt",
+    "n72s.txt",
+    "n88i.txt",
+    "n88s.txt"
+  ],
+  "seed_order": [
+    655278728,
+    655278730,
+    655278727,
+    655278729,
+    655278731
+  ],
+  "variant_order": [
+    "A",
+    "R",
+    "F"
+  ],
+  "ok_rows": 270
+}

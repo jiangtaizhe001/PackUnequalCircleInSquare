@@ -1,0 +1,39 @@
+{
+  "stage": "calibration",
+  "seed_group": 37192811,
+  "derived_seeds": [
+    653278721,
+    653278722,
+    653278723,
+    653278724,
+    653278725
+  ],
+  "rounds": 5,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n32s.txt",
+    "n32i.txt",
+    "n50s.txt",
+    "n50i.txt",
+    "n80s.txt",
+    "n80i.txt"
+  ],
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    }
+  ],
+  "jobs": 3,
+  "timeout_override": 25
+}

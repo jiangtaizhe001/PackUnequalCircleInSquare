@@ -1,0 +1,3 @@
+stage,status,reason
+formal_validation,not_run,"screening decision not_promoted: R vs F G5=-0.0135pp (CI [-0.0571,+0.0381]); R vs A G5=+0.0075pp (CI [-0.0398,+0.0600]); min gain < 0.03pp"
+small_scale_regression,not_run,screening not promoted

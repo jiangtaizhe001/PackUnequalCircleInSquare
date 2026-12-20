@@ -1,0 +1,226 @@
+{
+  "stage": "calibration",
+  "seed_group": 37192811,
+  "derived_seeds": [
+    653278721,
+    653278722,
+    653278723,
+    653278724,
+    653278725
+  ],
+  "rounds": 5,
+  "jobs": 3,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n32s.txt",
+    "n32i.txt",
+    "n50s.txt",
+    "n50i.txt",
+    "n80s.txt",
+    "n80i.txt"
+  ],
+  "timeout_override": 25,
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    }
+  ],
+  "compiler": "g++.EXE (MinGW-W64 x86_64-ucrt-mcf-seh, built by Brecht Sanders) 13.2.0",
+  "source_sha256": "a41f6fd166b65fdd14795fd4dcc08cc5f2dd96b26598fa5eb1778f83bdaf98a4",
+  "binary_sha256": {
+    "F": "5a1b241c1c9e28b55d359007b16ad75a640e72f10c343f4af717a2eebb12e98b",
+    "A": "a7509b88731c1c5696a414a0a1a0847df0c568005fbc2770b2061195321254e8"
+  },
+  "started": "2026-12-20 11:05:15",
+  "cpu_count": 8,
+  "runs_per_round": 80,
+  "rounds_meta": [
+    {
+      "stage": "calibration",
+      "seed_group": 37192811,
+      "round": 1,
+      "started": "2026-12-20 11:05:16",
+      "finished": "2026-12-20 11:16:33",
+      "wall_time_s": 676.5,
+      "cpu_load_before": 39.0,
+      "cpu_load_after": 30.0,
+      "tasks": 80,
+      "retried": 0,
+      "instance_order": [
+        "n80s.txt",
+        "n50s.txt",
+        "n13s.txt",
+        "n32s.txt",
+        "n32i.txt",
+        "n80i.txt",
+        "n50i.txt",
+        "n13i.txt"
+      ],
+      "seed_order": [
+        653278723,
+        653278724,
+        653278721,
+        653278722,
+        653278725
+      ],
+      "variant_order": [
+        "F",
+        "A"
+      ],
+      "ok_rows": 80
+    },
+    {
+      "stage": "calibration",
+      "seed_group": 37192811,
+      "round": 2,
+      "started": "2026-12-20 11:16:34",
+      "finished": "2026-12-20 11:27:51",
+      "wall_time_s": 676.57,
+      "cpu_load_before": 31.0,
+      "cpu_load_after": 38.0,
+      "tasks": 80,
+      "retried": 0,
+      "instance_order": [
+        "n13s.txt",
+        "n50s.txt",
+        "n13i.txt",
+        "n32i.txt",
+        "n50i.txt",
+        "n80i.txt",
+        "n80s.txt",
+        "n32s.txt"
+      ],
+      "seed_order": [
+        653278721,
+        653278725,
+        653278722,
+        653278724,
+        653278723
+      ],
+      "variant_order": [
+        "A",
+        "F"
+      ],
+      "ok_rows": 80
+    },
+    {
+      "stage": "calibration",
+      "seed_group": 37192811,
+      "round": 3,
+      "started": "2026-12-20 11:27:52",
+      "finished": "2026-12-20 11:39:08",
+      "wall_time_s": 676.48,
+      "cpu_load_before": 34.0,
+      "cpu_load_after": 52.0,
+      "tasks": 80,
+      "retried": 0,
+      "instance_order": [
+        "n80i.txt",
+        "n32s.txt",
+        "n50i.txt",
+        "n50s.txt",
+        "n32i.txt",
+        "n80s.txt",
+        "n13i.txt",
+        "n13s.txt"
+      ],
+      "seed_order": [
+        653278724,
+        653278725,
+        653278723,
+        653278722,
+        653278721
+      ],
+      "variant_order": [
+        "F",
+        "A"
+      ],
+      "ok_rows": 80
+    },
+    {
+      "stage": "calibration",
+      "seed_group": 37192811,
+      "round": 4,
+      "started": "2026-12-20 11:39:10",
+      "finished": "2026-12-20 11:50:26",
+      "wall_time_s": 676.5,
+      "cpu_load_before": 58.0,
+      "cpu_load_after": 26.0,
+      "tasks": 80,
+      "retried": 0,
+      "instance_order": [
+        "n50i.txt",
+        "n80i.txt",
+        "n50s.txt",
+        "n32i.txt",
+        "n13s.txt",
+        "n32s.txt",
+        "n80s.txt",
+        "n13i.txt"
+      ],
+      "seed_order": [
+        653278722,
+        653278721,
+        653278725,
+        653278724,
+        653278723
+      ],
+      "variant_order": [
+        "A",
+        "F"
+      ],
+      "ok_rows": 80
+    },
+    {
+      "stage": "calibration",
+      "seed_group": 37192811,
+      "round": 5,
+      "started": "2026-12-20 11:50:28",
+      "finished": "2026-12-20 12:01:44",
+      "wall_time_s": 676.39,
+      "cpu_load_before": 37.0,
+      "cpu_load_after": 35.0,
+      "tasks": 80,
+      "retried": 0,
+      "instance_order": [
+        "n13i.txt",
+        "n50s.txt",
+        "n80s.txt",
+        "n50i.txt",
+        "n32s.txt",
+        "n13s.txt",
+        "n32i.txt",
+        "n80i.txt"
+      ],
+      "seed_order": [
+        653278722,
+        653278723,
+        653278721,
+        653278725,
+        653278724
+      ],
+      "variant_order": [
+        "F",
+        "A"
+      ],
+      "ok_rows": 80
+    }
+  ],
+  "finished": "2026-12-20 12:01:44",
+  "wall_time_s": 3389.49,
+  "ok_records": 400,
+  "status_counts": {
+    "ok": 400
+  }
+}

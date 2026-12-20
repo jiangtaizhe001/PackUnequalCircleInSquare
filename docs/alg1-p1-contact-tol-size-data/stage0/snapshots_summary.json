@@ -1,0 +1,62 @@
+[
+  {
+    "instance": "n32s.txt",
+    "exit": 0,
+    "snapshots": 60,
+    "elapsed": 25.11
+  },
+  {
+    "instance": "n32i.txt",
+    "exit": 0,
+    "snapshots": 60,
+    "elapsed": 25.08
+  },
+  {
+    "instance": "n50s.txt",
+    "exit": 0,
+    "snapshots": 37,
+    "elapsed": 25.07
+  },
+  {
+    "instance": "n50i.txt",
+    "exit": 0,
+    "snapshots": 39,
+    "elapsed": 25.01
+  },
+  {
+    "instance": "n64s.txt",
+    "exit": 0,
+    "snapshots": 26,
+    "elapsed": 25.01
+  },
+  {
+    "instance": "n64i.txt",
+    "exit": 0,
+    "snapshots": 17,
+    "elapsed": 25.01
+  },
+  {
+    "instance": "n80s.txt",
+    "exit": 0,
+    "snapshots": 11,
+    "elapsed": 25.02
+  },
+  {
+    "instance": "n80i.txt",
+    "exit": 0,
+    "snapshots": 12,
+    "elapsed": 25.01
+  },
+  {
+    "instance": "n100s.txt",
+    "exit": 0,
+    "snapshots": 4,
+    "elapsed": 25.01
+  },
+  {
+    "instance": "n100i.txt",
+    "exit": 0,
+    "snapshots": 7,
+    "elapsed": 25.01
+  }
+]

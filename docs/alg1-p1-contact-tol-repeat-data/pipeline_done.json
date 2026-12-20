@@ -1,0 +1,31 @@
+{
+  "calibration_done": true,
+  "screen_rounds": 2,
+  "screening_done": true,
+  "decision": {
+    "both_positive": false,
+    "min_gain_pp": -0.013518343359268308,
+    "min_gain_ge_0.03": false,
+    "per_group_all_positive": {
+      "R_vs_F": false,
+      "R_vs_A": false
+    },
+    "per_type_all_positive": {
+      "R_vs_F": false,
+      "R_vs_A": false
+    },
+    "n_concentration": {
+      "R_vs_F": {
+        "max_positive_n_share": 0.771094705274721,
+        "concentrated": true
+      },
+      "R_vs_A": {
+        "max_positive_n_share": 0.5243640011011476,
+        "concentrated": true
+      }
+    },
+    "single_group_or_n_concentration": true,
+    "qualifies_for_validation": false,
+    "ruling": "not_promoted"
+  }
+}

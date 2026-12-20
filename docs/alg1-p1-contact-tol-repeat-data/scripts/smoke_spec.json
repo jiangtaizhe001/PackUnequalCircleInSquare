@@ -1,0 +1,31 @@
+{
+  "stage": "smoke",
+  "seed_group": 37192811,
+  "derived_seeds": [
+    653278721,
+    653278722,
+    653278723,
+    653278724,
+    653278725
+  ],
+  "rounds": 1,
+  "timeout": 1,
+  "instances": [
+    "n13s.txt"
+  ],
+  "variants": [
+    {
+      "label": "F",
+      "params": {
+        "useAdaptiveContactTol": false
+      }
+    },
+    {
+      "label": "A",
+      "params": {
+        "useAdaptiveContactTol": true,
+        "contactTolMax": 0.001
+      }
+    }
+  ]
+}

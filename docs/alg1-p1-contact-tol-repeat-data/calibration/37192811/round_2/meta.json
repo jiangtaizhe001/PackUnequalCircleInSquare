@@ -1,0 +1,34 @@
+{
+  "stage": "calibration",
+  "seed_group": 37192811,
+  "round": 2,
+  "started": "2026-12-20 11:16:34",
+  "finished": "2026-12-20 11:27:51",
+  "wall_time_s": 676.57,
+  "cpu_load_before": 31.0,
+  "cpu_load_after": 38.0,
+  "tasks": 80,
+  "retried": 0,
+  "instance_order": [
+    "n13s.txt",
+    "n50s.txt",
+    "n13i.txt",
+    "n32i.txt",
+    "n50i.txt",
+    "n80i.txt",
+    "n80s.txt",
+    "n32s.txt"
+  ],
+  "seed_order": [
+    653278721,
+    653278725,
+    653278722,
+    653278724,
+    653278723
+  ],
+  "variant_order": [
+    "A",
+    "F"
+  ],
+  "ok_rows": 80
+}

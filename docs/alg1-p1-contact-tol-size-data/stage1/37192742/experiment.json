@@ -1,0 +1,81 @@
+{
+  "stage": "stage1",
+  "base_seed": 37192742,
+  "derived_seeds": [
+    584278514,
+    584278515,
+    584278516,
+    584278517,
+    584278518
+  ],
+  "repeat": 5,
+  "jobs": 3,
+  "instances": [
+    "n12s.txt",
+    "n12i.txt",
+    "n16s.txt",
+    "n16i.txt",
+    "n24s.txt",
+    "n24i.txt",
+    "n32s.txt",
+    "n32i.txt",
+    "n40s.txt",
+    "n40i.txt",
+    "n50s.txt",
+    "n50i.txt",
+    "n56s.txt",
+    "n56i.txt",
+    "n64s.txt",
+    "n64i.txt",
+    "n80s.txt",
+    "n80i.txt",
+    "n100s.txt",
+    "n100i.txt"
+  ],
+  "timeout_override": 25,
+  "variants": {
+    "F": {
+      "useAdaptiveContactTol": false
+    },
+    "A": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.001
+    },
+    "A2": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002
+    },
+    "R001": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactTolRelMax": 0.001
+    },
+    "R002": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactTolRelMax": 0.002
+    },
+    "R004": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactTolRelMax": 0.004
+    },
+    "R008": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactTolRelMax": 0.008
+    },
+    "R016": {
+      "useAdaptiveContactTol": true,
+      "contactTolMax": 0.002,
+      "contactTolRelMax": 0.016
+    }
+  },
+  "expected_rows_per_variant": 100,
+  "compiler": "g++.EXE (MinGW-W64 x86_64-ucrt-mcf-seh, built by Brecht Sanders) 13.2.0",
+  "source_sha256": "a41f6fd166b65fdd14795fd4dcc08cc5f2dd96b26598fa5eb1778f83bdaf98a4",
+  "started": "2026-12-20 00:02:21",
+  "source_files": {},
+  "finished": "2026-12-20 01:53:36",
+  "wall_time_s": 6674.63
+}

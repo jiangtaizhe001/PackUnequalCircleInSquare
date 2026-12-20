@@ -3,6 +3,7 @@
 > 实验日期：2026-12-19。执行计划见 [alg1-p1-contact-tol-plan.md](alg1-p1-contact-tol-plan.md)。
 > 全部求解测试使用 `--jobs 2`，编译为 `g++ 13.2.0 -std=c++17 -O2`。
 > 实验基线为提交 `1a434d4` 的 P1 代码（L-BFGS SUMT + 邻接表 + warm start）。
+> **后续更新（2026-12-20）**：补充重复性标定与同面板复筛后，没有任何自适应变体展现可复现的实用收益，代码默认已改为 `useAdaptiveContactTol=false`（固定 `contactTol=1e-6`），见 [alg1-p1-contact-tol-repeat-results.md](alg1-p1-contact-tol-repeat-results.md)。
 
 ## 1. 结论摘要
 

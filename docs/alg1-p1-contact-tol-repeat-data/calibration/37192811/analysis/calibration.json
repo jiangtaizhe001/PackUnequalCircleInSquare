@@ -1,0 +1,41 @@
+{
+  "stage": "calibration",
+  "seed_group": 37192811,
+  "instances": [
+    "n13s.txt",
+    "n13i.txt",
+    "n32s.txt",
+    "n32i.txt",
+    "n50s.txt",
+    "n50i.txt",
+    "n80s.txt",
+    "n80i.txt"
+  ],
+  "variants": [
+    "F",
+    "A"
+  ],
+  "rounds": 5,
+  "seeds": [
+    653278721,
+    653278722,
+    653278723,
+    653278724,
+    653278725
+  ],
+  "panel_best5_A_vs_F_by_round_pp": {
+    "1": -0.086422701550836,
+    "2": 0.06290208248344538,
+    "3": -0.10064041224083156,
+    "4": -0.13696773991672254,
+    "5": 0.022418789198744706
+  },
+  "panel_best5_A_vs_F_mean_pp": -0.04774199640524,
+  "panel_best5_A_vs_F_sd_pp": 0.08576176403757463,
+  "panel_best5_A_vs_F_range_pp": 0.19986982240016793,
+  "screen_rounds_decision": 2,
+  "decision_rule": "2 rounds if panel best5 SD >= 0.03 pp, else 1 round",
+  "noise_summary_note": "within/between variance decomposition descriptive; 5 seeds x 5 rounds per instance/variant",
+  "rows_used": 400,
+  "total_runs_expected": 400
+}

@@ -228,7 +228,7 @@ PackUnequalCircleInSquareTester::Status test(const PackUnequalCircleInSquare& in
 	record.precision(OutputDigitNum);
 	record << instanceName << '\t' << randSeed << '\t' << status.sqaureLen << '\t'
 		<< Timer::msDuration(begTime, tester.getReportTime()) << '\t'
-		<< status.circleNumDiff << '\n';
+		<< status.circleNumDiff << '\t' << status.overlapLen << '\n';
 	appendLogLine(logPath, record.str());
 
 	return status;
