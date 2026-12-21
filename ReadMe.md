@@ -25,6 +25,121 @@ NP 难组合优化问题算法 SDK 与测试数据集.
 | 二维连接体矩形容器装箱问题       | PackBallStickModelInRect                                                                                                         |                               |
 | 布尔表达式可满足性问题           | Satisfiability                                                                                                                   |                               |
 
+## PackUnequalCircleInSquare 当前求解器实现
+
+本仓库 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp` 实现了一个面向不等圆方形容器装箱的混合元启发式求解器，入口为
+`solvePackUnequalCircleInSquare()`，核心逻辑位于 `szx::jtz` 命名空间。算法详细设计与实验记录见：
+
+- [算法主流程](docs/alg1.md) 与 [搜索参数](docs/alg1-opt.md)
+- [SUMT/接触方程精修](docs/alg1-exact-polish.md)
+- [论文机制 A–E 移植清单](docs/alg1-paper-mechanisms.md)
+- [大规模实例的 P0/P1/P2 机制](docs/alg1-large-n.md)
+- [P2 消融实验计划](docs/alg1-p2-ablation-plan.md) 与 [结果](docs/alg1-p2-ablation-results.md)
+
+### 1. 数学模型
+
+令 $r_{\max}=\max_i r_i$、$a_i=r_i/r_{\max}$，在单位正方形 $[0,1]^2$ 中用公共尺度 $s$ 表示圆 $i$ 的模拟半径
+$a_i s$，最大化 $s$ 等价于最小化容器边长 $L=r_{\max}/s$：
+
+$$
+\|p_i-p_j\|\ge(a_i+a_j)s,\qquad
+a_i s\le x_i,y_i\le 1-a_i s.
+$$
+
+给定圆心布局可计算紧致尺度 $s_{\mathrm{cap}}(P)$（`geom::capScale`），对外报告前再用
+`verify` 按真实半径复核墙与圆对约束；装填密度为 $\phi=\pi s^2\sum_i a_i^2$。
+内部尺度阈值与搜索安全余量由 `common::Params` 统一配置，最终报告采用 `reportSink=1e-13`。
+
+### 2. 求解主流程
+
+主流程位于 `basin::hop`：
+
+1. **初始化**：用单行布局 `geom::rowLayout` 构造可行起点，经浅精修后立即报告，再以
+   `basin::compact` 做台球碰撞压密。
+2. **盆地跳跃主循环**：每轮从当前布局缩小尺度（`shrinkLayout`），按 `useGap` 分支选择离散
+   结构算子或 `randomPerturb` 随机扰动；随后由 `compact` 完成混合与增长压密，浅精修后经
+   `verify` 检查，并用机制 C 的能量探针阈值（`useEnergyAcceptance`）决定是否接受为 `current`。
+   连续失败达到 `restartLimit`/`gapRestartLimit` 时重启；连续失败每达到
+   `energyBurstEveryFailures` 的倍数时插入一次短时完整能量搜索。
+3. **完整能量阈值搜索**（`fullEnergySearch`）：固定 $s_T=\texttt{best.s}$，先在当前最好
+   容器内做多起点固定尺度搜索（`thresholdSearchAtScale`），用 URP/SRP 扰动与动态阈值接受
+   $\Delta E<Th_E$ 迭代；每次得到近可行或可改善的布局后立即做深容器调整（`fit::exactPolish`），
+   仅当尺度严格改善且 `verify` 通过时更新并报告 `best`。
+4. **收尾精修**：主循环与尾段结束后再次对 `best` 执行深 SUMT + 定尺度接触方程 + `capScale`
+   精修，通过 `verify` 后报告。
+
+### 3. 关键模块与机制
+
+| 命名空间/函数 | 作用 |
+| --- | --- |
+| `geom` | 行布局、RSA/随机装填密度起点、重启布局、尺度上界、`capScale` 与几何工具 |
+| `collision` | 事件驱动的台球碰撞压密；运动包围盒加速候选圆对筛选，失败段用全圆对扫描重试 |
+| `energy` | 固定容器重叠能量与解析梯度；L-BFGS（Hager–Zhang 或 Armijo）；两阶段局部优化；SRP 扰动 |
+| `moves` | 解析空隙检测 $V_1$、互不重叠目的集 $V_2$、松散度 $\chi$、源/目的分类、整批/双次跳移、交换与循环移位 |
+| `fit` | 残差接触解 `refine`、SUMT 罚函数序列、稠密 LM 回退、L-BFGS SUMT、接触方程 Newton、`exactPolish` |
+| `linesearch` | Hager–Zhang 近似 Wolfe 线搜索，供固定尺度能量与 SUMT 的 L-BFGS 共用 |
+| `basin` | `compact`、固定尺度 DTS 预算、阈值搜索、完整能量搜索与主盆地跳跃 `hop` |
+
+主要机制：
+
+- **台球碰撞压密**（`collision`/`basin::compact`）：以尺度增长率 $g$ 推动圆碰撞并弹性更新速度，
+  分段重试与降速处理堵塞/失败，得到当前盆地的刚性布局。
+- **能量阈值接受与 DTS**（机制 C，`energy`/`basin::thresholdSearchAtScale`）：固定尺度下最小化
+  重叠能量 $E(P,s)$，允许 $E>0$ 的中间解，按动态阈值 $\Delta E<Th_E$ 接受；`useSrp=true` 时在
+  URP 与 SRP 之间自适应切换。$n=9..32$ 的固定尺度迭代预算按 $n$ 从 40/20 线性增至 1000/400。
+- **空隙离散算子**（机制 E，`moves`）：解析求三圆/两圆一墙/一圆两墙相切 void，生成 $V_1$、
+  $V_2$，按源/目的分类与半径（或 $\chi$）顺序整批跳入，可启用双次跳移；另有交换、循环移位与
+  网格净空回退。跳移本身不直接更新 `best`，仍需压密、精修与 `verify`。
+- **两阶段局部优化与邻接表**（机制 B，`energy::minimizeOverlapTwoStage`）：$n\ge32$ 时先用全圆对
+  粗优化（梯度容差 $10^{-2}$），再用 $d_{\mathrm{cut}}=4s$ 的邻接表 + 四面墙做高精度 L-BFGS
+  （$10^{-13}$）；P2 起按圆心位移与尺度增长在求值前重建邻接表，超过重建上限回退全圆对。
+- **SUMT + 接触方程精修**（`fit::exactPolish`）：$n\le32$ 先做残差接触爬升；深精修做
+  $1/(\lambda s^2)+E$ 的 SUMT 序列（$\lambda:10^6\to10^{15}$，10 轮），默认用带邻接表维护的
+  L-BFGS 求解（`useSumtLbfgs=true`），再做定尺度接触方程 Newton（$n\le128$）与 `capScale` 收紧；
+  $n>40$ 的 L-BFGS 路径不再受 `exactMaxCircles` 限制。
+- **Hager–Zhang 线搜索**（P2，`linesearch::hagerZhang`）：近似 Wolfe 条件 + ULP 级
+  $\varepsilon_k$ 容差 + 割线扩张/立方插值收缩，用于固定尺度能量与 SUMT 的两个 L-BFGS；
+  `useHagerZhangLineSearch=false` 可回退 Armijo。
+- **RSA / 随机装填多起点**（P2，`geom`/`basin`）：按 $\phi_0$ 换算 $s_0=\sqrt{\phi_0/(\pi\sum a_i^2)}$，
+  RSA 按半径降序拒绝重叠放置，随机装填在目标密度下采样后用 L-BFGS 松弛并以 `capScale` 收紧；
+  初始化附带候选，主循环重启按概率替换 `restartLayout`。
+- **自适应接触阈值**（P1 实验开关，`moves::chooseContactTolerance`）：从 `contactTol=1e-6` 起按
+  $|V_1|/n$ 目标带逐级放大阈值；消融后默认 `useAdaptiveContactTol=false`，保留实现供实验使用。
+
+### 4. 默认参数与开关
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `useVoidMoves` | `true` | 开启空隙跳移、交换与循环移位 |
+| `useEnergyAcceptance` | `true` | 主循环按机制 C 能量阈值接受候选 |
+| `useFullEnergySearch` | `true` | 启用完整固定尺度能量搜索与尾段预算 |
+| `energySearchFraction` / `energyLargeSearchFraction` | `0.05` / `0.25` | $n\le8$ / $n\ge9$ 的尾段时间份额 |
+| `useSrp` | `true` | 完整 C 中 URP/SRP 自适应切换 |
+| `useTwoStageLocal` / `twoStageMinCircles` | `true` / `32` | 两阶段局部优化及其规模门槛 |
+| `useSumtPolish` / `useSumtLbfgs` | `true` / `true` | 启用 SUMT 精修与 L-BFGS SUMT 路径 |
+| `useSumtAdjacency` / `useSumtLbfgsWarmStart` | `true` / `true` | SUMT 细阶段邻接表与跨 $\lambda$ 记忆 |
+| `useHagerZhangLineSearch` | `true` | 两个 L-BFGS 默认使用 HZ 近似 Wolfe 线搜索 |
+| `useNeighborMaintenance` | `true` | 两阶段与 SUMT 细阶段按位移/尺度维护邻接表 |
+| `useRsaInit` | `true` | 开启独立 RSA / 随机装填多起点候选 |
+| `useAdaptiveContactTol` | `false` | P1 自适应接触阈值默认关闭 |
+| `contactTol` | `1e-6` | 接触方程与 void 接触图的基础绝对容差 |
+| `sumtGradTol` / `sumtLbfgsIter` | `1e-13` / `400` | SUMT L-BFGS 梯度容差与迭代上限 |
+| `reportSink` | `1e-13` | 报告尺度的相对安全余量 |
+
+> P2 消融结果（阶段 0–3 与独立验证 seed `20261222`）：三项全开的 `V_FULL` 相对基线平均
+> 相对差距差约 −0.020 pp（95% CI `[−0.064, +0.022]`，命中 62→60，不显著），通过预注册
+> 不劣化门槛且等级 0 保持 20/20 命中；仅开邻接表维护的 `V_NM` 在独立验证中未复现优势。
+> 因此默认保留 `V_FULL` 的三项开关为 `true`，详细数据见
+> [P2 消融结果](docs/alg1-p2-ablation-results.md)。
+
+### 5. 时间控制与正确性
+
+- 所有搜索循环、压密段、精修阶段与 L-BFGS/线搜索都检查 `restMilliSec()>0`，总时间上限是硬约束；
+- 只有通过 `verify` 的可行布局才会调用 `reportNewOptima()`；`best` 仅在边长严格改善时更新；
+- 内部随机性全部来自传入的 `seed` 初始化的 `common::Rng`，同一版本/种子可复现；
+- 核心操作为 $O(n^2)$ 的 `capScale` 与全圆对能量；两阶段/SUMT 的邻接表在正常阶段把每次求值
+  降为 $O(n+\text{邻接边})$，最坏情况仍能回退全圆对；台球压密用运动包围盒筛选减少候选圆对。
+
 
 ## 提交要求
 
