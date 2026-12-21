@@ -1,0 +1,63 @@
+{
+  "stage": "stage1",
+  "seed": 20261224,
+  "repeat": 5,
+  "instances": [
+    "n5s.txt", "n5i.txt",
+    "n9s.txt", "n9i.txt",
+    "n12s.txt", "n12i.txt",
+    "n20s.txt", "n20i.txt",
+    "n32s.txt", "n32i.txt",
+    "n50s.txt", "n50i.txt",
+    "n100s.txt", "n100i.txt"
+  ],
+  "timeout": null,
+  "timeout_overrides": {
+    "n50s.txt": 30,
+    "n50i.txt": 30,
+    "n100s.txt": 30,
+    "n100i.txt": 30
+  },
+  "variants": [
+    {
+      "label": "V0",
+      "params": {
+        "useHagerZhangLineSearch": false,
+        "useNeighborMaintenance": false,
+        "useRsaInit": false
+      }
+    },
+    {
+      "label": "V_HZ",
+      "params": {
+        "useHagerZhangLineSearch": true,
+        "useNeighborMaintenance": false,
+        "useRsaInit": false
+      }
+    },
+    {
+      "label": "V_NM",
+      "params": {
+        "useHagerZhangLineSearch": false,
+        "useNeighborMaintenance": true,
+        "useRsaInit": false
+      }
+    },
+    {
+      "label": "V_RSA",
+      "params": {
+        "useHagerZhangLineSearch": false,
+        "useNeighborMaintenance": false,
+        "useRsaInit": true
+      }
+    },
+    {
+      "label": "V_FULL",
+      "params": {
+        "useHagerZhangLineSearch": true,
+        "useNeighborMaintenance": true,
+        "useRsaInit": true
+      }
+    }
+  ]
+}

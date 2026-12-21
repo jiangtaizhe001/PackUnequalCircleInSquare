@@ -2,7 +2,7 @@
 
 给定固定半径 $r_i$，在单位正方形内使用共同尺度 $s$ 和模拟半径 $a_i s$，其中 $a_i=r_i/\max_j r_j$。台球碰撞压密提高 $s$，最后用 $L=\max_i r_i/s$ 换算正方形边长。主要改进是**根据搜索进展切换扰动，并允许当前布局有限度地变差**，探索原先单调接受规则无法经过的布局。现行主流程见 [alg1.md](alg1.md)。
 
-> **与当前代码的对应（以代码为准）**：本文写于机制 C/E 接入前。当前默认接受规则已改为机制 C 的能量探针版（`Params::useEnergyAcceptance = true`，见 [alg1.md](alg1.md) §5 与 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md) §3.2）；本文 §2 的边长动态阈值接受只在 `useEnergyAcceptance = false` 时启用。解析空隙跳移、交换和循环移位已在 `namespace moves` 中实现，重启使用 `geom::restartLayout` 的半径降序随机放置（见 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md) §5）。
+> **与当前代码的对应（以代码为准）**：本文写于机制 C/E 接入前。当前默认接受规则已改为机制 C 的能量探针版（`Params::useEnergyAcceptance = true`，见 [alg1.md](alg1.md) §5 与 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md) §3.2）；本文 §2 的边长动态阈值接受只在 `useEnergyAcceptance = false` 时启用。解析空隙跳移、交换和循环移位已在 `namespace moves` 中实现，重启使用 `geom::restartLayout` 的半径降序随机放置（见 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md) §5）；P2 起主循环重启按 `rsaRestartProb` 改用独立 RSA/随机装填多起点，失败再回退 `restartLayout`（见 [alg1-large-n.md §7.3](alg1-large-n.md#73-rsa--随机装填多起点)）。
 
 | 文献 | 借鉴的机制 | 在本算法中的用法 |
 | --- | --- | --- |

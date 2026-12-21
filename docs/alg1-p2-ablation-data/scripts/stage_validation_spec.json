@@ -1,0 +1,44 @@
+{
+  "stage": "stage_validation",
+  "seed": 20261222,
+  "repeat": 5,
+  "instances": [
+    "n7s.txt", "n7i.txt",
+    "n8s.txt", "n8i.txt",
+    "n9s.txt", "n9i.txt",
+    "n10s.txt", "n10i.txt",
+    "n11s.txt", "n11i.txt",
+    "n12s.txt", "n12i.txt",
+    "n13s.txt", "n13i.txt",
+    "n14s.txt", "n14i.txt",
+    "n15s.txt", "n15i.txt"
+  ],
+  "timeout": null,
+  "timeout_overrides": {},
+  "variants": [
+    {
+      "label": "V0",
+      "params": {
+        "useHagerZhangLineSearch": false,
+        "useNeighborMaintenance": false,
+        "useRsaInit": false
+      }
+    },
+    {
+      "label": "V_FULL",
+      "params": {
+        "useHagerZhangLineSearch": true,
+        "useNeighborMaintenance": true,
+        "useRsaInit": true
+      }
+    },
+    {
+      "label": "V_NM",
+      "params": {
+        "useHagerZhangLineSearch": false,
+        "useNeighborMaintenance": true,
+        "useRsaInit": false
+      }
+    }
+  ]
+}

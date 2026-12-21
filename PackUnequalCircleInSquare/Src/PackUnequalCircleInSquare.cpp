@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -183,6 +184,32 @@ struct Params {
 	Coord voidBoundaryTol = 1e-6; // tolerance for a void touching the square boundary.
 	bool useDoubleVoidJump = true; // second jump after rebuilding the contact/void graph.
 	Coord voidDoubleJumpProb = 0.75; // probability of using the two-jump protocol.
+	// P2 ablation default (docs/alg1-p2-ablation-results.md): V_FULL, i.e. all three P2
+	// mechanisms stay enabled.  Stage 2 + independent validation (seed 20261222) combined
+	// gave mean gap difference -0.020 pp (95% CI [-0.064, +0.022]) and hits 62->60 for
+	// V_FULL vs V0, passing the pre-registered non-inferiority margin while the
+	// neighbour-maintenance-only arm V_NM failed validation.  Keep the switches as A/B hooks.
+	// P2 (docs/alg1-large-n.md): Hager-Zhang approximate-Wolfe line search for the L-BFGS solvers.
+	bool useHagerZhangLineSearch = true;
+	Coord hzDelta = 0.1;       // sufficient-decrease coefficient, in (0, 1/2).
+	Coord hzSigma = 0.9;       // curvature coefficient, in (delta, 1).
+	Coord hzExpandFactor = 5.0; // cap of one expansion step (non-bracketing iterates).
+	int hzMaxEvals = 40;       // line-search evaluation cap.
+	// P2: displacement-based neighbour-list maintenance (two-stage fixed-scale and SUMT).
+	bool useNeighborMaintenance = true; // A/B switch: static lists when false.
+	Coord sumtAdjMarginFraction = 0.5; // share of the geometric slack used before rebuilding.
+	int twoStageAdjRebuildLimit = 2;   // neighbour-list rebuilds before the full-pair fallback.
+	Coord twoStageAdjMarginFraction = 0.5; // same margin share for mechanism B.
+	// P2: independent RSA / random-packing multi-start candidates.
+	bool useRsaInit = true;
+	Coord rsaDensity = 0.65;       // target packing fraction of RSA placement.
+	Coord rsaShrinkFactor = 0.85;  // scale multiplier after a failed RSA trial.
+	int rsaMaxTrials = 6;          // scale-decrease trials before falling back to restartLayout.
+	int rsaAttemptsPerCircle = 64; // random samples per circle in one RSA trial.
+	Coord randomPackDensity = 0.75; // target packing fraction of the overlapping random packing.
+	int randomPackLocalIter = 30;  // fixed-scale L-BFGS iterations relaxing a random packing.
+	int rsaInitCandidates = 1;     // extra density-based starts during initialization.
+	Coord rsaRestartProb = 0.5;    // probability that a main-loop restart uses a density-based start.
 
 	Params()
 		: eta(1e-9), shrinkBase(0.02), shrinkMax(0.08), shrinkStep(0.02),
@@ -219,6 +246,106 @@ inline void resolveContactStrategy(int circleNum, Params& pr) {
 		pr.contactTolRelMax = pr.contactTolRelMaxLarge;
 	}
 	pr.contactRelativeSplit = 0;
+}
+
+// P2 neighbour-list maintenance shared by the two-stage fixed-scale optimizer and the SUMT
+// fine stage.  `lists[i]` holds the pairs j < i within `cutoff` at the snapshot `base`.
+// An omitted pair had distance >= cutoff at build time; after a maximum displacement D it can
+// overlap at current scale s only if cutoff - 2D < 2 * maxRadius * s (because the normalized
+// radius is at most maxRadius <= 1, so (a_i + a_j) s <= 2 maxRadius s).  The guard rebuilds the
+// list before that inequality can be violated, up to `rebuildLimit` times, and then falls back
+// to all pairs j < i.
+struct NeighborState {
+	std::vector<std::vector<int>> lists;
+	std::vector<Coord> base; // packed centers at the last rebuild (first 2n entries).
+	Coord dCut;
+	Coord fraction;
+	Coord cutoff;    // dCut * scale at the last rebuild.
+	Coord maxRadius; // max a_i.
+	int rebuilds;
+	int rebuildLimit;
+	bool full;       // true: enumerate every pair j < i.
+
+	NeighborState()
+		: dCut(4.0), fraction(0.5), cutoff(0.0), maxRadius(1.0), rebuilds(0), rebuildLimit(0), full(true) {}
+};
+
+inline void buildNeighborListsAt(const std::vector<Coord>& x, int n, Coord cutoff,
+	std::vector<std::vector<int>>& lists)
+{
+	lists.assign(static_cast<size_t>(n), std::vector<int>());
+	if (!(cutoff > 0.0)) { return; }
+	const Coord cutoff2 = cutoff * cutoff;
+	for (int i = 0; i < n; ++i) {
+		for (int j = 0; j < i; ++j) {
+			const Coord dx = x[2 * i] - x[2 * j];
+			const Coord dy = x[2 * i + 1] - x[2 * j + 1];
+			if (dx * dx + dy * dy < cutoff2) { lists[i].push_back(j); }
+		}
+	}
+}
+
+inline void initNeighborState(NeighborState& state, const std::vector<Coord>& x, int n,
+	const std::vector<Coord>& a, Coord scale, Coord dCut, int rebuildLimit, Coord fraction)
+{
+	state.dCut = dCut;
+	state.fraction = max2(0.0, min2(1.0, fraction));
+	state.rebuildLimit = max2(0, rebuildLimit);
+	state.rebuilds = 0;
+	state.maxRadius = 0.0;
+	for (size_t k = 0; k < a.size(); ++k) { state.maxRadius = max2(state.maxRadius, a[k]); }
+	if (!(dCut > 0.0) || !(scale > 0.0) || n <= 1 || static_cast<int>(x.size()) < 2 * n) {
+		state.full = true;
+		state.lists.clear();
+		state.base.clear();
+		state.cutoff = 0.0;
+		return;
+	}
+	state.full = false;
+	state.base.assign(x.begin(), x.begin() + 2 * n);
+	state.cutoff = dCut * scale;
+	buildNeighborListsAt(x, n, state.cutoff, state.lists);
+}
+
+// Rebuild at the current state; returns false (and switches to full pairs) once the rebuild
+// budget is exhausted or the state is not valid for a new list.
+inline bool rebuildNeighborState(NeighborState& state, const std::vector<Coord>& x, int n,
+	Coord scale)
+{
+	if (state.full) { return false; }
+	if (state.rebuilds >= state.rebuildLimit || !(scale > 0.0) || !std::isfinite(scale)
+		|| !(state.dCut > 0.0) || static_cast<int>(x.size()) < 2 * n) {
+		state.full = true;
+		state.lists.clear();
+		state.base.clear();
+		state.cutoff = 0.0;
+		return false;
+	}
+	++state.rebuilds;
+	state.base.assign(x.begin(), x.begin() + 2 * n);
+	state.cutoff = state.dCut * scale;
+	buildNeighborListsAt(x, n, state.cutoff, state.lists);
+	return true;
+}
+
+// Check the stale-list guard before evaluating a point.  A rebuild happens before the current
+// point is evaluated, so every evaluation stays exact for the full objective.
+inline void ensureNeighborState(NeighborState& state, const std::vector<Coord>& x, int n,
+	Coord scale)
+{
+	if (state.full) { return; }
+	if (!(scale > 0.0) || !std::isfinite(scale) || state.base.empty()) { return; }
+	Coord disp2 = 0.0;
+	for (int i = 0; i < n; ++i) {
+		const Coord dx = x[2 * i] - state.base[2 * i];
+		const Coord dy = x[2 * i + 1] - state.base[2 * i + 1];
+		const Coord d2 = dx * dx + dy * dy;
+		if (d2 > disp2) { disp2 = d2; }
+	}
+	const Coord slack = state.cutoff - 2.0 * state.maxRadius * scale;
+	const bool stale = !(slack > 0.0) || 2.0 * std::sqrt(disp2) > state.fraction * slack;
+	if (!stale) { return; }
+	rebuildNeighborState(state, x, n, scale);
 }
 
 } // namespace common
@@ -396,6 +523,73 @@ common::Layout restartLayout(const std::vector<Coord>& a, common::Rng& rng,
 	return rowLayout(a, rng, true);
 }
 
+// P2 (paper 2 section 3.3 / paper 3 section f): common scale for a target packing fraction
+// phi = pi s^2 sum a_i^2, in the unit-square model.  The paper's circular-container estimate
+// R0 = sqrt(N / 0.85) is not used here.
+Coord densityScale(const std::vector<Coord>& a, Coord density) {
+	if (!(density > 0.0) || !std::isfinite(density)) { return 0.0; }
+	const Coord phi = common::min2(1.0, density);
+	Coord sumSq = 0.0;
+	for (size_t i = 0; i < a.size(); ++i) { sumSq += a[i] * a[i]; }
+	if (!(sumSq > 0.0)) { return 0.0; }
+	return std::sqrt(phi / (common::Pi * sumSq));
+}
+
+// Random sequential adsorption (RSA) at a fixed scale: place circles from largest to smallest,
+// sampling a uniform center inside the wall margins and rejecting overlapping samples.  Returns
+// false when any circle exhausts `attemptsPerCircle` samples or the time budget runs out.
+bool rsaLayout(const std::vector<Coord>& a, common::Rng& rng, Coord scale, int attemptsPerCircle,
+	const TimeLeft& restMilliSec, common::Layout& out)
+{
+	const int n = static_cast<int>(a.size());
+	if (n <= 0 || !(scale > 0.0) || !std::isfinite(scale)) { return false; }
+	std::vector<int> order(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) { order[i] = i; }
+	std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return a[i] > a[j]; });
+	const int attempts = common::max2(1, attemptsPerCircle);
+	common::Layout layout(common::Positions(static_cast<size_t>(n)), scale);
+	std::vector<int> placed;
+	placed.reserve(static_cast<size_t>(n));
+	for (int i : order) {
+		if (restMilliSec() <= 0) { return false; }
+		const Coord radius = a[i] * scale;
+		if (!(2.0 * radius < 1.0)) { return false; }
+		const Coord inset = radius + 1e-10;
+		bool found = false;
+		for (int sample = 0; sample < attempts; ++sample) {
+			if ((sample & 31) == 0 && restMilliSec() <= 0) { return false; }
+			const Coord2d q = {{rng.randomIn(inset, 1.0 - inset), rng.randomIn(inset, 1.0 - inset)}};
+			if (clearance(q, layout, a, i, placed) >= radius + 1e-12) {
+				layout.p[i] = q;
+				placed.push_back(i);
+				found = true;
+				break;
+			}
+		}
+		if (!found) { return false; }
+	}
+	out = layout;
+	return true;
+}
+
+// P2: uniformly random centers inside the wall-valid box at `scale`; overlaps are allowed, as in
+// paper 2's RandomPacking(R0).  Callers relax the layout and price it with capScale.
+common::Layout randomPackingLayout(const std::vector<Coord>& a, common::Rng& rng, Coord scale) {
+	const int n = static_cast<int>(a.size());
+	common::Positions p(static_cast<size_t>(n));
+	for (int i = 0; i < n; ++i) {
+		const Coord r = a[i] * scale;
+		if (r < 0.5) {
+			p[i][0] = rng.randomIn(r, 1.0 - r);
+			p[i][1] = rng.randomIn(r, 1.0 - r);
+		} else {
+			p[i][0] = 0.5;
+			p[i][1] = 0.5;
+		}
+	}
+	return common::Layout(p, scale);
+}
+
 // tightest feasible scale of a given center layout (used to keep the best feasible snapshot).
 common::Layout tighten(const common::Layout& l, const std::vector<Coord>& a, Coord eta) {
 	common::Layout r = l;
@@ -405,6 +599,197 @@ common::Layout tighten(const common::Layout& l, const std::vector<Coord>& a, Coo
 }
 
 } // namespace geom
+
+
+// ------------------------------ linesearch : Hager-Zhang approximate Wolfe --------------------
+// P2 (paper 1 section 4.2, paper 2 section 3.2).  Both independent L-BFGS solvers (fixed-scale
+// energy and SUMT) use the approximate Wolfe line search of Hager & Zhang (2005):
+//
+//   f(x + alpha d) <= f(x) + eps_k + delta * alpha * g(x)^T d
+//   sigma * lambda0 <= g(x + alpha d)^T d <= (2 delta - 1) * lambda0,
+//
+// where lambda0 = g(x)^T d < 0, eps_k = 8 eps_machine |f(x)|, 0 < delta < 1/2 and
+// delta < sigma < 1.  The second inequality
+// allows a small positive directional derivative, which is what makes the line search accurate
+// enough for the 1e-13 gradient tolerance on flat/ill-conditioned contact landscapes.  Iterates
+// that do not bracket a minimum are expanded with a secant estimate capped by `hzExpandFactor`;
+// a bracketed interval is narrowed by safeguarded cubic Hermite interpolation.  Invalid trial
+// points (for example a non-positive common scale) are treated as an upper bracket bound.
+namespace linesearch {
+
+template <typename Eval>
+bool hagerZhang(const std::vector<Coord>& x, const std::vector<Coord>& d,
+	const std::vector<Coord>& g0, Coord f0, Eval&& eval,
+	const common::Params& pr, const TimeLeft& restMilliSec,
+	std::vector<Coord>& xOut, std::vector<Coord>& gOut, Coord& fOut, Coord& alphaOut)
+{
+	const int dim = static_cast<int>(x.size());
+	if (dim == 0 || static_cast<int>(d.size()) != dim
+		|| static_cast<int>(g0.size()) != dim) { return false; }
+	auto dot = [&](const std::vector<Coord>& u, const std::vector<Coord>& v) {
+		Coord z = 0.0;
+		for (int k = 0; k < dim; ++k) { z += u[k] * v[k]; }
+		return z;
+	};
+	const Coord lambda0 = dot(g0, d);
+	if (!(lambda0 < 0.0) || !std::isfinite(lambda0)) { return false; }
+	Coord delta = pr.hzDelta;
+	if (!std::isfinite(delta)) { delta = 0.1; }
+	delta = common::max2(1e-6, common::min2(0.499, delta));
+	Coord sigma = pr.hzSigma;
+	if (!std::isfinite(sigma)) { sigma = 0.9; }
+	sigma = common::max2(delta + 1e-6, common::min2(0.999, sigma));
+	const Coord lowerCurv = sigma * lambda0; // negative
+	const Coord upperCurv = (2.0 * delta - 1.0) * lambda0; // positive for delta < 1/2
+	Coord maxExpand = pr.hzExpandFactor;
+	if (!std::isfinite(maxExpand) || maxExpand < 1.0) { maxExpand = 5.0; }
+	const int maxEval = (pr.hzMaxEvals > 0) ? pr.hzMaxEvals : 40;
+	// Inexact-value tolerance of the approximate Wolfe condition (Hager & Zhang's eps_k):
+	// near a flat minimum the true decrease can fall below one ULP of `f0`, so a strict test
+	// would reject every trial and burn the whole line-search budget.  A few ULPs of `f0`
+	// keep the line search moving while the gradient check governs convergence.
+	const Coord valueEps = 8.0 * std::numeric_limits<Coord>::epsilon() * std::fabs(f0);
+
+	std::vector<Coord> gTrial(static_cast<size_t>(dim));
+	std::vector<Coord> xTrial(static_cast<size_t>(dim));
+	xOut.assign(static_cast<size_t>(dim), 0.0);
+	gOut.assign(static_cast<size_t>(dim), 0.0);
+	bool hasBest = false;
+	Coord bestAlpha = 0.0;
+	Coord bestPhi = 0.0;
+	Coord bestValue = f0;
+	std::vector<Coord> bestX(static_cast<size_t>(dim)), bestG(static_cast<size_t>(dim));
+
+	auto evaluate = [&](Coord alpha, Coord& phi, Coord& lam, Coord& val) -> bool {
+		for (int k = 0; k < dim; ++k) { xTrial[k] = x[k] + alpha * d[k]; }
+		val = eval(xTrial, gTrial);
+		if (!std::isfinite(val)) { return false; }
+		lam = dot(gTrial, d);
+		if (!std::isfinite(lam)) { return false; }
+		phi = val - f0;
+		return true;
+	};
+
+	Coord lo = 0.0, phiLo = 0.0, lamLo = lambda0;
+	Coord hi = 0.0, phiHi = 0.0, lamHi = 0.0;
+	bool hasHi = false;
+	bool hiValid = true;
+	Coord alpha = 1.0;
+	int evals = 0;
+
+	while (evals < maxEval && restMilliSec() > 0) {
+		++evals;
+		Coord phi = 0.0, lam = lambda0, val = f0;
+		const bool ok = evaluate(alpha, phi, lam, val);
+		if (ok) {
+			// Compare with the approximate Wolfe decrease tolerance `valueEps`; this also keeps
+			// sub-ULP decreases near convergence acceptable, like the original `<=` Armijo test.
+			const bool decrease = val <= f0 + valueEps + delta * alpha * lambda0;
+			if (decrease && (!hasBest || phi < bestPhi)) {
+				hasBest = true;
+				bestAlpha = alpha;
+				bestPhi = phi;
+				bestValue = val;
+				bestX = xTrial;
+				bestG = gTrial;
+			}
+			const bool satisfied = decrease && lam >= lowerCurv && lam <= upperCurv;
+			if (satisfied) {
+				xOut = xTrial;
+				gOut = gTrial;
+				fOut = val;
+				alphaOut = alpha;
+				return true;
+			}
+			if (!hasHi) {
+				const bool bracket = !decrease || lam > upperCurv;
+				if (bracket) {
+					hi = alpha;
+					phiHi = phi;
+					lamHi = lam;
+					hasHi = true;
+					hiValid = true;
+				} else {
+					// Enough decrease but the directional derivative is still too negative:
+					// expand past alpha using the secant of lambda, capped at maxExpand.
+					const Coord oldLo = lo;
+					const Coord oldLam = lamLo;
+					lo = alpha;
+					phiLo = phi;
+					lamLo = lam;
+					Coord ratio = maxExpand;
+					const Coord denom = lam - oldLam;
+					if (denom > 0.0 && lam < 0.0) {
+						ratio = -lam / denom;
+						if (!std::isfinite(ratio) || ratio <= 0.0) { ratio = maxExpand; }
+					}
+					if (ratio < 1.0) { ratio = 1.0; }
+					if (ratio > maxExpand) { ratio = maxExpand; }
+					alpha = lo + (lo - oldLo) * ratio;
+					if (!(alpha > lo) || !std::isfinite(alpha) || alpha > 1e12) { break; }
+					continue;
+				}
+			} else {
+				// Update the bracket using the current interior point.
+				if (!decrease || phi > phiLo || lam > upperCurv) {
+					hi = alpha;
+					phiHi = phi;
+					lamHi = lam;
+					hiValid = true;
+				} else {
+					lo = alpha;
+					phiLo = phi;
+					lamLo = lam;
+				}
+			}
+		} else {
+			// Invalid trial (non-positive scale or non-finite objective): upper bound.
+			if (!hasHi) {
+				hi = alpha;
+				hasHi = true;
+				hiValid = false;
+			} else if (alpha > lo && alpha < hi) {
+				hi = alpha;
+				hiValid = false;
+			} else {
+				break;
+			}
+		}
+
+		if (hasHi) {
+			const Coord width = hi - lo;
+			if (!(width > 1e-14 * (1.0 + std::fabs(lo) + std::fabs(hi)))) { break; }
+			Coord next = 0.5 * (lo + hi);
+			if (hiValid) {
+				const Coord d1 = lamLo + lamHi - 3.0 * (phiHi - phiLo) / width;
+				const Coord disc = d1 * d1 - lamLo * lamHi;
+				if (disc >= 0.0) {
+					const Coord sqrtDisc = std::sqrt(disc);
+					const Coord denom = lamHi - lamLo + 2.0 * sqrtDisc;
+					if (denom != 0.0) {
+						const Coord theta = (lamHi + sqrtDisc - d1) / denom;
+						const Coord candidate = hi - width * theta;
+						if (std::isfinite(candidate) && candidate > lo && candidate < hi) {
+							next = candidate;
+						}
+					}
+				}
+				if (!(next > lo + 1e-3 * width && next < hi - 1e-3 * width)) {
+					next = 0.5 * (lo + hi);
+				}
+			}
+			alpha = next;
+		}
+	}
+	if (!hasBest) { return false; }
+	xOut = bestX;
+	gOut = bestG;
+	fOut = bestValue;
+	alphaOut = bestAlpha;
+	return true;
+}
+
+} // namespace linesearch
 
 
 // ------------------------------ energy : overlap energy for mechanism C ----------------------
@@ -486,10 +871,11 @@ Coord overlapEnergyAndGradient(const common::Positions& p, const std::vector<Coo
 }
 
 // Self-contained L-BFGS for the fixed-container energy.  It deliberately keeps its own history
-// and line search instead of calling the SUMT solver in `namespace fit`.
+// instead of calling the SUMT solver in `namespace fit`.  P2 adds the Hager-Zhang line search
+// (`useHagerZhangLineSearch`) and a displacement-maintained neighbour list (`adjState`).
 Coord minimizeOverlap(common::Positions& p, const std::vector<Coord>& a, Coord s,
-	const TimeLeft& restMilliSec, int maxIter, Coord gradTol,
-	const std::vector<std::vector<int>>* neighbors = nullptr)
+	const TimeLeft& restMilliSec, int maxIter, Coord gradTol, const common::Params& pr,
+	common::NeighborState* adjState = nullptr)
 {
 	const int n = static_cast<int>(a.size());
 	const int dim = 2 * n;
@@ -509,8 +895,13 @@ Coord minimizeOverlap(common::Positions& p, const std::vector<Coord>& a, Coord s
 		return q;
 	};
 	auto eval = [&](const std::vector<Coord>& v, std::vector<Coord>& g) {
+		if (adjState != nullptr && pr.useNeighborMaintenance) {
+			common::ensureNeighborState(*adjState, v, n, s);
+		}
+		const std::vector<std::vector<int>>* lists =
+			(adjState != nullptr && !adjState->full) ? &adjState->lists : nullptr;
 		common::Positions q = positionsOf(v);
-		return overlapEnergyAndGradient(q, a, s, g, neighbors);
+		return overlapEnergyAndGradient(q, a, s, g, lists);
 	};
 	auto dot = [&](const std::vector<Coord>& u, const std::vector<Coord>& v) {
 		Coord z = 0.0;
@@ -564,18 +955,23 @@ Coord minimizeOverlap(common::Positions& p, const std::vector<Coord>& a, Coord s
 			rhoHist.clear();
 		}
 
-		// Armijo backtracking; a step that only repeats the current energy is not useful.
 		Coord step = 1.0;
 		Coord trialValue = value;
 		bool accepted = false;
-		for (int ls = 0; ls < 24 && restMilliSec() > 0; ++ls) {
-			for (int idx = 0; idx < dim; ++idx) { xNew[idx] = x[idx] + step * d[idx]; }
-			trialValue = eval(xNew, gNew);
-			if (trialValue < value + 1e-4 * step * dg) {
-				accepted = true;
-				break;
+		if (pr.useHagerZhangLineSearch) {
+			accepted = linesearch::hagerZhang(x, d, g, value, eval, pr, restMilliSec,
+				xNew, gNew, trialValue, step);
+		} else {
+			// Legacy Armijo backtracking; a step that only repeats the current energy is not useful.
+			for (int ls = 0; ls < 24 && restMilliSec() > 0; ++ls) {
+				for (int idx = 0; idx < dim; ++idx) { xNew[idx] = x[idx] + step * d[idx]; }
+				trialValue = eval(xNew, gNew);
+				if (trialValue < value + 1e-4 * step * dg) {
+					accepted = true;
+					break;
+				}
+				step *= 0.5;
 			}
-			step *= 0.5;
 		}
 		if (!accepted) { break; }
 
@@ -611,39 +1007,71 @@ Coord minimizeOverlap(common::Positions& p, const std::vector<Coord>& a, Coord s
 	return value;
 }
 
+// Pack centers into the layout used by the neighbour-list helpers.
+std::vector<Coord> packPositions(const common::Positions& p) {
+	std::vector<Coord> x(p.size() * 2);
+	for (size_t i = 0; i < p.size(); ++i) {
+		x[2 * i] = p[i][0];
+		x[2 * i + 1] = p[i][1];
+	}
+	return x;
+}
+
 // Mechanism B (paper 2 section 3.2): first run L-BFGS on the full pair energy with a coarse
 // gradient tolerance, then rebuild a neighbour list, and refine with that list plus all wall
-// terms at high tolerance.  The cut-off is `dCut * s`; all wall terms are always kept.  The
-// Recheck all pairs after refinement. If an omitted pair now overlaps, repair the layout
-// with the full objective while there is time left.
+// terms at high tolerance.  The cut-off is `dCut * s`; all wall terms are always kept.  P2
+// maintains the list against displacement (and scale growth is absent at fixed s): whenever the
+// circles move far enough that the 2 * s slack of the dCut = 4 cutoff could be exhausted, the
+// list is rebuilt in place, up to `twoStageAdjRebuildLimit` times, then full pairs are used.
+// Every stage is followed by a full-energy recheck as a safety net.
 Coord minimizeOverlapTwoStage(common::Positions& p, const std::vector<Coord>& a, Coord s,
-	const TimeLeft& restMilliSec, int maxIter, Coord coarseGradTol, Coord fineGradTol, Coord dCut)
+	const TimeLeft& restMilliSec, int maxIter, Coord coarseGradTol, Coord fineGradTol, Coord dCut,
+	const common::Params& pr)
 {
-	const Coord coarseValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, coarseGradTol);
 	const int n = static_cast<int>(a.size());
-	std::vector<std::vector<int>> neighbors(static_cast<size_t>(n));
-	const Coord cutoff = dCut * s;
-	for (int i = 0; i < n; ++i) {
-		if (restMilliSec() <= 0) { return coarseValue; }
-		for (int j = 0; j < i; ++j) {
-			const Coord dx = p[i][0] - p[j][0];
-			const Coord dy = p[i][1] - p[j][1];
-			if (std::hypot(dx, dy) < cutoff) { neighbors[i].push_back(j); }
-		}
-	}
+	const Coord coarseValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, coarseGradTol, pr);
 	if (restMilliSec() <= 0) { return coarseValue; }
 
 	common::Positions coarse = p;
-	const Coord neighborValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, fineGradTol, &neighbors);
-	Coord fullValue = overlapEnergy(p, a, s);
-	if (fullValue > neighborValue && restMilliSec() > 0) {
-		fullValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, fineGradTol);
+	const int rebuildLimit = common::max2(0, pr.twoStageAdjRebuildLimit);
+	common::NeighborState state;
+	std::vector<Coord> packed = packPositions(p);
+	common::initNeighborState(state, packed, n, a, s, dCut, rebuildLimit,
+		pr.twoStageAdjMarginFraction);
+	Coord fineValue = coarseValue;
+	bool haveFine = false;
+	for (int guard = 0; guard <= rebuildLimit + 1 && restMilliSec() > 0; ++guard) {
+		const Coord neighborValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, fineGradTol, pr,
+			state.full ? nullptr : &state);
+		if (state.full) {
+			fineValue = overlapEnergy(p, a, s);
+			haveFine = true;
+			break;
+		}
+		const Coord fullValue = overlapEnergy(p, a, s);
+		const Coord eps = 1e-28 * common::max2(1.0, std::fabs(neighborValue));
+		if (!(fullValue > neighborValue + eps)) {
+			fineValue = fullValue;
+			haveFine = true;
+			break;
+		}
+		// The list missed an overlapping pair (normally impossible with the guard, but kept as
+		// a safety net): rebuild at the current positions and retry while budget remains.
+		packed = packPositions(p);
+		if (!common::rebuildNeighborState(state, packed, n, s)) { break; }
 	}
-	if (fullValue > coarseValue) {
+	if (!haveFine) {
+		if (restMilliSec() > 0) {
+			fineValue = minimizeOverlap(p, a, s, restMilliSec, maxIter, fineGradTol, pr);
+		} else {
+			fineValue = overlapEnergy(p, a, s);
+		}
+	}
+	if (fineValue > coarseValue) {
 		p.swap(coarse);
 		return coarseValue;
 	}
-	return fullValue;
+	return fineValue;
 }
 
 // Sequential Random Perturbation (mechanism D, paper 1 algorithm 3).  Each round applies a small
@@ -1947,12 +2375,13 @@ struct SumtLbfgsHistory {
 	}
 };
 
-// P1: L-BFGS on the SUMT augmented objective over `(p_0, ..., p_{n-1}, s)`.  The line search is
-// Armijo backtracking on the same half objective; the history uses a relative curvature guard so
-// that it remains usable down to the 1e-13 gradient tolerance.
+// P1/P2: L-BFGS on the SUMT augmented objective over `(p_0, ..., p_{n-1}, s)`.  P2 switches the
+// line search to Hager-Zhang (`useHagerZhangLineSearch`; Armijo remains as the A/B fallback) and
+// maintains the neighbour list through `adjState`.  The history uses a relative curvature guard
+// so that it remains usable down to the 1e-13 gradient tolerance.
 Coord minimizeAugmentedLbfgs(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
 	const TimeLeft& restMilliSec, int maxIter, Coord gradTol, SumtLbfgsHistory& history,
-	const std::vector<std::vector<int>>* neighbors = nullptr)
+	const common::Params& pr, common::NeighborState* adjState = nullptr)
 {
 	const int n = static_cast<int>(a.size());
 	const int dim = 2 * n + 1;
@@ -1977,7 +2406,20 @@ Coord minimizeAugmentedLbfgs(std::vector<Coord>& x, const std::vector<Coord>& a,
 	std::vector<Coord>& rhoHist = history.rhoHist;
 	const int memory = 8;
 
-	Coord value = augmentedHalfValueAndGradient(x, a, lambda, g, neighbors);
+	auto eval = [&](const std::vector<Coord>& v, std::vector<Coord>& grad) -> Coord {
+		if (!(v[2 * n] > 0.0) || !std::isfinite(v[2 * n])) {
+			grad.assign(static_cast<size_t>(dim), 0.0);
+			return common::Inf;
+		}
+		if (adjState != nullptr && pr.useNeighborMaintenance) {
+			common::ensureNeighborState(*adjState, v, n, v[2 * n]);
+		}
+		const std::vector<std::vector<int>>* lists =
+			(adjState != nullptr && !adjState->full) ? &adjState->lists : nullptr;
+		return augmentedHalfValueAndGradient(v, a, lambda, grad, lists);
+	};
+
+	Coord value = eval(x, g);
 	for (int iter = 0; iter < maxIter && restMilliSec() > 0; ++iter) {
 		if (!std::isfinite(value) || maxAbs(g) <= gradTol) { break; }
 		const int m = static_cast<int>(sHist.size());
@@ -2011,15 +2453,20 @@ Coord minimizeAugmentedLbfgs(std::vector<Coord>& x, const std::vector<Coord>& a,
 		Coord step = 1.0;
 		Coord trialValue = value;
 		bool accepted = false;
-		for (int ls = 0; ls < 40 && restMilliSec() > 0; ++ls) {
-			for (int idx = 0; idx < dim; ++idx) { xNew[idx] = x[idx] + step * d[idx]; }
-			if (!(xNew[2 * n] > 0.0)) { step *= 0.5; continue; }
-			trialValue = augmentedHalfValueAndGradient(xNew, a, lambda, gNew, neighbors);
-			if (std::isfinite(trialValue) && trialValue <= value + 1e-4 * step * dg) {
-				accepted = true;
-				break;
+		if (pr.useHagerZhangLineSearch) {
+			accepted = linesearch::hagerZhang(x, d, g, value, eval, pr, restMilliSec,
+				xNew, gNew, trialValue, step);
+		} else {
+			for (int ls = 0; ls < 40 && restMilliSec() > 0; ++ls) {
+				for (int idx = 0; idx < dim; ++idx) { xNew[idx] = x[idx] + step * d[idx]; }
+				if (!(xNew[2 * n] > 0.0)) { step *= 0.5; continue; }
+				trialValue = eval(xNew, gNew);
+				if (std::isfinite(trialValue) && trialValue <= value + 1e-4 * step * dg) {
+					accepted = true;
+					break;
+				}
+				step *= 0.5;
 			}
-			step *= 0.5;
 		}
 		if (!accepted) { break; }
 
@@ -2053,58 +2500,42 @@ Coord minimizeAugmentedLbfgs(std::vector<Coord>& x, const std::vector<Coord>& a,
 	return value;
 }
 
-// Neighbour lists for the fine SUMT stage: all entries j < i with distance < dCut * s.  An
-// overlap requires distance < (a_i + a_j) * s <= 2 * s, so the default dCut = 4 gives a factor-two
-// geometric margin even while s grows inside one penalty round.
-std::vector<std::vector<int>> buildSumtNeighbors(const std::vector<Coord>& x,
-	const std::vector<Coord>& a, Coord dCut)
-{
-	const int n = static_cast<int>(a.size());
-	std::vector<std::vector<int>> neighbors(static_cast<size_t>(n));
-	const Coord cutoff = dCut * x[2 * n];
-	if (!(cutoff > 0.0)) { return neighbors; }
-	const Coord cutoff2 = cutoff * cutoff;
-	for (int i = 0; i < n; ++i) {
-		for (int j = 0; j < i; ++j) {
-			const Coord dx = x[2 * i] - x[2 * j];
-			const Coord dy = x[2 * i + 1] - x[2 * j + 1];
-			if (dx * dx + dy * dy < cutoff2) { neighbors[i].push_back(j); }
-		}
-	}
-	return neighbors;
-}
-
-// One SUMT penalty round with the P1 solver.  A short full-pair coarse L-BFGS stage stabilises
-// the local configuration; the fine stage uses the neighbour list.  After the fine stage the full
-// pair energy is re-evaluated: if an omitted pair overlaps, the list is rebuilt at the new
-// positions and the fine solve is repeated; after the rebuild budget the full-pair L-BFGS is the
-// fallback.  The caller still prices the final layout with the full `capScale` and `verify`.
+// One SUMT penalty round with the P1/P2 solver.  A short full-pair coarse L-BFGS stage stabilises
+// the local configuration; the fine stage uses the neighbour list with P2 displacement-based
+// maintenance (rebuild + retry, then full-pair fallback after `sumtAdjRebuildLimit`).  After the
+// fine stage the full pair energy is re-evaluated as an additional safety net.  The caller still
+// prices the final layout with the full `capScale` and `verify`.
 void minimizeAugmentedRound(std::vector<Coord>& x, const std::vector<Coord>& a, Coord lambda,
 	const common::Params& pr, const TimeLeft& restMilliSec, SumtLbfgsHistory& history)
 {
+	const int n = static_cast<int>(a.size());
 	const int fineIter = (pr.sumtLbfgsIter > 0) ? pr.sumtLbfgsIter : pr.sumtInnerIter;
 	if (!pr.useSumtAdjacency || !(pr.sumtDCut > 0.0)) {
-		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, nullptr);
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, pr);
 		return;
 	}
 	const int coarseIter = common::max2(0, pr.sumtCoarseIter);
 	if (coarseIter > 0 && restMilliSec() > 0) {
-		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, coarseIter, pr.sumtGradTol, history, nullptr);
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, coarseIter, pr.sumtGradTol, history, pr);
 	}
 	const int rebuildLimit = common::max2(0, pr.sumtAdjRebuildLimit);
+	common::NeighborState state;
+	common::initNeighborState(state, x, n, a, x[2 * n], pr.sumtDCut, rebuildLimit,
+		pr.sumtAdjMarginFraction);
 	std::vector<Coord> scratch;
-	for (int rebuild = 0; rebuild <= rebuildLimit && restMilliSec() > 0; ++rebuild) {
-		const std::vector<std::vector<int>> neighbors = buildSumtNeighbors(x, a, pr.sumtDCut);
+	for (int guard = 0; guard <= rebuildLimit + 1 && restMilliSec() > 0; ++guard) {
 		const Coord neighborValue = minimizeAugmentedLbfgs(x, a, lambda, restMilliSec,
-			fineIter, pr.sumtGradTol, history, &neighbors);
+			fineIter, pr.sumtGradTol, history, pr, state.full ? nullptr : &state);
+		if (state.full) { return; } // the fine stage already used full pairs after fallback.
 		const Coord fullValue = augmentedHalfValueAndGradient(x, a, lambda, scratch, nullptr);
 		const Coord eps = 1e-28 * common::max2(1.0, std::fabs(neighborValue));
 		if (!(fullValue > neighborValue + eps)) { return; }
 		// The neighbour model missed an overlapping pair; discard the history learned from it.
 		history.clear();
+		if (!common::rebuildNeighborState(state, x, n, x[2 * n])) { break; }
 	}
 	if (restMilliSec() > 0) {
-		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, nullptr);
+		minimizeAugmentedLbfgs(x, a, lambda, restMilliSec, fineIter, pr.sumtGradTol, history, pr);
 	}
 }
 
@@ -2800,10 +3231,10 @@ FixedScaleResult thresholdSearchAtScale(const std::vector<Coord>& a,
 		if (pr.useTwoStageLocal && n >= pr.twoStageMinCircles) {
 			return energy::minimizeOverlapTwoStage(p, a, sTarget, restMilliSec,
 				pr.energyLocalIter, pr.twoStageCoarseGradTol,
-				pr.twoStageFineGradTol, pr.twoStageDCut);
+				pr.twoStageFineGradTol, pr.twoStageDCut, pr);
 		}
 		return energy::minimizeOverlap(p, a, sTarget, restMilliSec,
-			pr.energyLocalIter, pr.energyGradTol * sTarget);
+			pr.energyLocalIter, pr.energyGradTol * sTarget, pr);
 	};
 
 	FixedScaleResult result;
@@ -2949,6 +3380,51 @@ void fullEnergySearch(const std::vector<Coord>& a, common::Layout& best, common:
 	}
 }
 
+// P2: independent density-based multi-start candidates (paper 2 section 3.3, paper 3 section f).
+// Both start from the unit-square density conversion s0 = sqrt(phi0 / (pi sum a_i^2)).
+//  * RSA: place circles from largest to smallest at random non-overlapping centers; a failed
+//    trial shrinks the scale by `rsaShrinkFactor` and retries.
+//  * Random packing: sample overlapping centers at `randomPackDensity`, relax them at the fixed
+//    scale with L-BFGS and price the result with `capScale` to obtain a feasible start.
+common::Layout rsaStartLayout(const std::vector<Coord>& a, const common::Params& pr,
+	common::Rng& rng, const TimeLeft& restMilliSec, bool& ok)
+{
+	ok = false;
+	common::Layout start;
+	Coord scale = geom::densityScale(a, pr.rsaDensity);
+	if (!(scale > 0.0)) { return start; }
+	scale = common::min2(scale, geom::scaleUpperBound(a));
+	Coord shrink = pr.rsaShrinkFactor;
+	if (!std::isfinite(shrink) || !(shrink > 0.0) || shrink >= 1.0) { shrink = 0.85; }
+	const int trials = common::max2(1, pr.rsaMaxTrials);
+	for (int trial = 0; trial < trials && restMilliSec() > 0; ++trial) {
+		if (geom::rsaLayout(a, rng, scale, pr.rsaAttemptsPerCircle, restMilliSec, start)) {
+			ok = true;
+			break;
+		}
+		scale *= shrink;
+	}
+	return start;
+}
+
+common::Layout randomPackStartLayout(const std::vector<Coord>& a, const common::Params& pr,
+	common::Rng& rng, const TimeLeft& restMilliSec, bool& ok)
+{
+	ok = false;
+	common::Layout start;
+	Coord scale = geom::densityScale(a, pr.randomPackDensity);
+	if (!(scale > 0.0)) { return start; }
+	scale = common::min2(scale, geom::scaleUpperBound(a));
+	start = geom::randomPackingLayout(a, rng, scale);
+	energy::minimizeOverlap(start.p, a, scale, restMilliSec, pr.randomPackLocalIter,
+		pr.energyGradTol * scale, pr);
+	const Coord cap = geom::capScale(start.p, a);
+	if (!(cap > 0.0) || !std::isfinite(cap)) { return start; }
+	start.s = (1.0 - pr.eta) * cap;
+	ok = true;
+	return start;
+}
+
 void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr, Coord rMax,
 	const TimeLeft& restMilliSec, const std::function<bool(const common::Layout&, CenterCoords&)>& verify,
 	const ReportNewOptima& report)
@@ -2988,6 +3464,30 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 		}
 	}
 
+	// P2: alternate the two density-based starts (RSA then random packing) on every request.
+	int densityStartCount = 0;
+	auto nextDensityStart = [&](const TimeLeft& budget, bool& ok) -> common::Layout {
+		ok = false;
+		const bool useRsa = ((densityStartCount % 2) == 0);
+		++densityStartCount;
+		return useRsa ? rsaStartLayout(a, pr, rng, budget, ok)
+			: randomPackStartLayout(a, pr, rng, budget, ok);
+	};
+	if (pr.useRsaInit && pr.rsaInitCandidates > 0) {
+		for (int k = 0; k < pr.rsaInitCandidates && searchTimeLeft() > 0
+			&& best.s < sMax * (1.0 - pr.boundTol); ++k) {
+			bool ok = false;
+			const common::Layout start = nextDensityStart(searchTimeLeft, ok);
+			if (!ok) { continue; }
+			common::Layout candidate = compact(start, a, rng, pr, sMax, searchTimeLeft, true);
+			polish(candidate, false, searchTimeLeft);
+			if (verify(candidate, output)) {
+				if (candidate.s > current.s) { current = candidate; }
+				updateBest(candidate);
+			}
+		}
+	}
+
 	// Split the remaining search budget between basin hopping and fixed-scale energy search.
 	long long energyReserve = 0;
 	const long long phaseStart = searchTimeLeft();
@@ -3014,8 +3514,16 @@ void hop(const std::vector<Coord>& a, common::Rng& rng, const common::Params& pr
 	Coord energyTheta = pr.energyThetaInitial;
 	while (mainTimeLeft() > 0 && best.s < sMax * (1.0 - pr.boundTol)) {
 		if (failures >= pr.restartLimit || gapIdle >= pr.gapRestartLimit) {
-			// gap jumps stopped paying off: start a new search from a fresh layout.
-			const common::Layout start = geom::restartLayout(a, rng, 0.9 * best.s, mainTimeLeft);
+			// gap jumps stopped paying off: start a new search from a fresh layout.  With
+			// `rsaRestartProb` the P2 density-based start replaces the legacy restart layout.
+			const bool densityRestart = pr.useRsaInit && pr.rsaRestartProb > 0.0
+				&& rng.random01() < pr.rsaRestartProb;
+			bool densityOk = false;
+			common::Layout start;
+			if (densityRestart) { start = nextDensityStart(mainTimeLeft, densityOk); }
+			if (!densityRestart || !densityOk) {
+				start = geom::restartLayout(a, rng, 0.9 * best.s, mainTimeLeft);
+			}
 			common::Layout candidate = compact(start, a, rng, pr, sMax, mainTimeLeft, true);
 			polish(candidate, false, mainTimeLeft);
 			if (verify(candidate, output)) {

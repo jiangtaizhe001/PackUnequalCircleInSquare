@@ -34,7 +34,7 @@ $$
 
 ## 2. 初始化与随机扰动
 
-初始布局可以用一行圆构造。设 $s=0.95/(2\sum_i a_i)$，将圆沿 $y=1/2$ 线依次放置，横向把剩余长度均分到两端和圆间的 $N+1$ 个间隔。这个构造对任意正半径都提供可行起点。重启时使用按半径从大到小的序贯随机放置（`geom::restartLayout`）：在约 $0.9$ 倍当前最好尺度下逐个圆随机采样位置并检查净空，放置失败时把尺度乘 $0.85$ 重试，预算耗尽后回退为随机排列的行布局；随后进入碰撞压密。
+初始布局可以用一行圆构造。设 $s=0.95/(2\sum_i a_i)$，将圆沿 $y=1/2$ 线依次放置，横向把剩余长度均分到两端和圆间的 $N+1$ 个间隔。这个构造对任意正半径都提供可行起点。重启时使用按半径从大到小的序贯随机放置（`geom::restartLayout`）：在约 $0.9$ 倍当前最好尺度下逐个圆随机采样位置并检查净空，放置失败时把尺度乘 $0.85$ 重试，预算耗尽后回退为随机排列的行布局；随后进入碰撞压密。P2 另加入独立的多起点密度候选（$s_0=\sqrt{\phi_0/(\pi\sum a_i^2)}$）：`geom::rsaLayout`/`basin::rsaStartLayout` 在目标密度下做序贯随机放置，`geom::randomPackingLayout`/`basin::randomPackStartLayout` 在目标密度下均匀采样允许重叠的圆心再经固定尺度 L-BFGS 松弛并用 `capScale` 收紧；初始压密后额外尝试 `rsaInitCandidates=1` 个候选，主循环重启时以 `rsaRestartProb=0.5` 用密度候选替换 `restartLayout`，失败时回退原有重启，详见 [alg1-large-n.md §7](alg1-large-n.md#7-p2-落地2026-12-20)。
 
 对当前可行布局 $(P,s)$ 生成一次跳跃的起点：
 
@@ -155,7 +155,8 @@ best, current ← 复核并报告初始行布局
 
 while 主搜索还有预算且 best 未接近尺度上界:
     if failures 达到 restartLimit 或 gapIdle 达到 gapRestartLimit:
-        start ← restartLayout(0.9 * best.s)
+        # 以 rsaRestartProb 选择密度多起点（RSA/随机装填交替），失败或未选中时用 restartLayout
+        start ← DensityStart() 或 restartLayout(0.9 * best.s)
         candidate ← Compact(start, 主搜索截止时间, mix=true)，随后浅精修
         current ← 首个复核通过的 candidate、start，或 best
         若 current 改进 best，则更新并报告
@@ -207,7 +208,7 @@ while 主搜索还有预算且 best 未接近尺度上界:
 
 完整版 C 在 URP 与 SRP 之间切换。SRP 每轮小幅扰动后做数步归一化梯度下降，再衰减扰动强度。一次外层尝试未能改善且搜索会继续时切换扰动类型，`useSrp = false` 时仅用 URP。
 
-当 `useTwoStageLocal` 开启且 $N\ge32$ 时，完整版 C 先用全圆对能量做粗优化，再用 $d_{\mathrm{cut}}=4s_T$ 的邻接表和四面墙做细优化。两阶段分别使用绝对梯度容差 $10^{-2}$、$10^{-13}$。细阶段后复核全量能量，发现表外重叠时用剩余预算做全圆对优化。大规模实例的后续方案见 [alg1-large-n.md](alg1-large-n.md)。
+当 `useTwoStageLocal` 开启且 $N\ge32$ 时，完整版 C 先用全圆对能量做粗优化，再用 $d_{\mathrm{cut}}=4s_T$ 的邻接表和四面墙做细优化。两阶段分别使用绝对梯度容差 $10^{-2}$、$10^{-13}$。P2 起固定尺度能量与 SUMT 的 L-BFGS 默认使用 Hager–Zhang 近似 Wolfe 线搜索（`linesearch::hagerZhang`，`useHagerZhangLineSearch=true`；关闭时回到 Armijo），两阶段与 SUMT 细阶段还共享 `common::NeighborState`：当圆心位移或 SUMT 尺度增长使 $d_{\mathrm{cut}}$ 几何余量耗尽前，在当前求值点重建邻接表，重建次数达上限后回退全圆对；细阶段后的全量能量复核仍然保留。细节与参数见 [alg1-large-n.md §7](alg1-large-n.md#7-p2-落地2026-12-20)。
 
 完整版 C 的外层循环与 DTS 迭代预算已经按大规模实例调整：
 
@@ -230,6 +231,8 @@ while 主搜索还有预算且 best 未接近尺度上界:
 | 完整版 C 时间份额 | 小实例尾段 5%；$n\ge9$ 尾段 25%；主循环时间片另以 10% 为累计上限 |
 | 完整版 C 单次外层试验 | 仅 $n\ge32$：搜索阶段最多用本次 C 时间片基数的 25%，下限 40 ms；用完仍会计价/调整该候选；$n<32$ 不限 |
 | 空隙跳移 | $V_2$ 贪心筛选；源 A/B/F/I/R、目的 A/B/I；默认 $\lambda=1$（最大可容纳 void）；`voidSlackOrderProb=0.5`；双跳概率 75% |
+| P2 线搜索与邻接表 | HZ 近似 Wolfe：`hzDelta=0.1`、`hzSigma=0.9`、`hzExpandFactor=5`、`hzMaxEvals=40`；邻接表按位移维护，`*AdjRebuildLimit=2`、`*AdjMarginFraction=0.5`、`useNeighborMaintenance=true` |
+| P2 密度多起点 | `useRsaInit=true`、`rsaDensity=0.65`、`rsaShrinkFactor=0.85`、`rsaMaxTrials=6`、`rsaAttemptsPerCircle=64`、`randomPackDensity=0.75`、`randomPackLocalIter=30`、`rsaInitCandidates=1`、`rsaRestartProb=0.5` |
 
 - 用静止圆随半径增长而相碰、$g=0$ 的迎面碰撞、增长圆撞墙、同时碰到两条墙等例子核对事件时间与碰撞后的间隙变化率。
 - 用单圆和双圆检查尺寸换算。双圆半径设为 $r_1,r_2$，分别放在相对角时可达到精确边长 $\max\{2\max_i r_i,(1+1/\sqrt{2})(r_1+r_2)\}$。这来自圆心最大间距 $\sqrt{2}(L-r_1-r_2)$。
@@ -245,6 +248,6 @@ while 主搜索还有预算且 best 未接近尺度上界:
 | 碰撞模拟 | 圆与圆、圆与墙的碰撞时间各用一个计算函数。查找下一事件和处理同一时刻的接触批次各用一个私有方法。 | 推进圆心和尺度、检查段预算、保存和恢复可行快照都留在单段循环里。 |
 | 盆地跳跃 | `shrinkLayout` 和 `randomPerturb` 生成可行扰动，`compact` 串联混合段与增长段。两者各自有循环，可以独立检查。 | 接受或拒绝候选、更新历史最好布局、统计停滞和触发重启都留在同一个搜索函数内。 |
 
-定义一个名字空间为jtz，各模块作为 `jtz` 内的子命名空间（当前实现包含 `common`、`geom`、`energy`、`moves`、`fit`、`collision`、`basin`），模块之间不得通过 `using namespace` 指令引入所有内容。上表列出主流程的三个模块，`common` 共享类型与参数，`energy` / `moves` / `fit` 分别承载机制 B–E 与精修。
+定义一个名字空间为jtz，各模块作为 `jtz` 内的子命名空间（当前实现包含 `common`、`geom`、`linesearch`、`energy`、`moves`、`fit`、`collision`、`basin`），模块之间不得通过 `using namespace` 指令引入所有内容。上表列出主流程的三个模块，`common` 共享类型与参数（含 P2 的 `NeighborState`），`linesearch` 提供两个 L-BFGS 共用的 Hager–Zhang 线搜索，`energy` / `moves` / `fit` 分别承载机制 B–E 与精修。
 
 禁止包含文件I/O、目录操作、多进程、网络通信、系统设置及其他操作系统API/ABI相关头文件，包含自行编写的头文件必须使用从根目录出发的相对路径。

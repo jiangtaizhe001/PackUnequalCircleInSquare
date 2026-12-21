@@ -3,7 +3,7 @@
 本文记录从 `paper/` 三篇论文中整理出的、面向大规模实例（尤其是 $n\ge9$ 和 $n\ge32$）的增量优化机制。
 A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1-paper-mechanisms.md)；
 本文不重复其伪代码，只说明"大 $n$ 时还缺什么、下一步按什么顺序补"。
-2026-12-17 已完成三个 P0 机制；2026-12-18 已落地两项 P1 机制。§1–§4 保留调研时的缺口分析与优先级，实际落地口径和参数见 §5（P0）与 §6（P1）。
+2026-12-17 已完成三个 P0 机制；2026-12-18 已落地两项 P1 机制；2026-12-20 已落地两项 P2 机制。§1–§4 保留调研时的缺口分析与优先级，实际落地口径和参数见 §5（P0）、§6（P1）与 §7（P2）。
 
 ## 0. 背景与时间尺度
 
@@ -28,8 +28,8 @@ A–E 五个基础机制的逐项实现细节见 [alg1-paper-mechanisms.md](alg1
 | P0 | 松散度 $\chi$ 与分类/批量跳移 | 论文3 §d、§e | 跳移选错对象、每次只移动一个圆，难以改变大 $n$ 的接触图 | **已实现**：$V_1$ 保留完整候选，$V_2$ 按半径降序贪心筛互不重叠；加入 $\chi_i$、A/B/F/I/R 源类别、A/B/I 目的类别、$\lambda$ 与整批配对、双次协议；见 §5.3 |
 | P1 | L-BFGS 化的 SUMT 容器调整 + 邻接表 | 论文1 §4.5 算法5；论文2 §3.5 算法4、§3.2 | 大 $n$ 下稠密 LM/QR 的 $O(n^3)$ 成本过高 | **已实现**：`fit::minimizeAugmentedRound` 用全圆对粗阶段 + `d_cut=4s` 邻接表细阶段 L-BFGS 求解 SUMT；表外重叠时重建邻接表并回退全圆对，L-BFGS 路径不再受 `exactMaxCircles=40` 限制；见 §6.1 |
 | P1 | 自适应接触阈值 | 论文3 §b | 固定小阈值可能让接触图断开，漏掉可用 void | **已实现**：`moves::chooseContactTolerance` 从 `contactTol` 起按 $|V_1|\approx2N$ 的带内目标逐级放大阈值，V1、接触图、交换/循环移位共用同一阈值；见 §6.2 |
-| P2 | RSA/随机装填初始化 | 论文2 §3.3；论文3 §f | 大 $n$ 需要多样性更高的起点 | 主起点是单行布局；随机重启已用 `restartLayout` 按半径降序随机采样（RSA 式，放置失败降低尺度，兜底行布局），但缺少独立的多起点 RSA/随机装填候选 |
-| P2 | Hager–Zhang 线搜索与邻接表维护 | 论文1 §4.2；论文2 §3.2 | 高精度 L-BFGS 在病态接触面上更稳；邻接表可能漏掉后期新接触 | 当前独立 L-BFGS 使用 Armijo；B 在细阶段后检查全量能量，发现表外重叠时回退到全圆对优化。基于位移重建邻接表仍是后续方案 |
+| P2 | RSA/随机装填初始化 | 论文2 §3.3；论文3 §f | 大 $n$ 需要多样性更高的起点 | **已实现**：`geom::densityScale`/`geom::rsaLayout`/`geom::randomPackingLayout` 与 `basin::rsaStartLayout`/`randomPackStartLayout` 生成独立多起点候选，初始化附加候选并在主循环重启时按概率替换 `restartLayout`；见 §7.3 |
+| P2 | Hager–Zhang 线搜索与邻接表维护 | 论文1 §4.2；论文2 §3.2 | 高精度 L-BFGS 在病态接触面上更稳；邻接表可能漏掉后期新接触 | **已实现**：`linesearch::hagerZhang` 近似 Wolfe 线搜索用于固定尺度能量与 SUMT 的 L-BFGS（Armijo 保留开关）；`common::NeighborState` 按圆心位移与尺度增长在求值前重建邻接表，B 与 SUMT 细阶段共用；见 §7.1–§7.2 |
 
 ## 2. 机制说明
 
@@ -104,6 +104,7 @@ $(P,s)$ 联合优化，包括：
 - 细阶段若位移较大，重建邻接表并重新优化；
 - 最终用全量 `capScale`、`verify` 复核；
 - 线搜索可改用论文1/2 的 Hager–Zhang。
+- 上述 Hager–Zhang 线搜索与基于位移的邻接表维护已按 §7.1–§7.2 落地。
 
 ### 2.5 自适应接触阈值
 
@@ -125,6 +126,7 @@ $$\phi=\pi s^2\sum_i a_i^2.$$
 
 若想按目标密度 $\phi_0$ 初始化，应取 $s_0=\sqrt{\phi_0/(\pi\sum_i a_i^2)}$。
 论文的 $R_0=\sqrt{N/0.85}$ 是圆形等圆容器公式，不能直接照搬。
+P2 已按 §7.3 将 RSA/随机装填作为独立多起点候选接入。
 
 ## 3. 对大 $n$ 推荐的实现顺序
 
@@ -146,7 +148,7 @@ $$\phi=\pi s^2\sum_i a_i^2.$$
 
 ## 5. P0 落地（2026-12-17）
 
-三个 P0 均已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。上面的 §1–§4 保留调研时的缺口和优先级，本节记录实际口径；P0 落地时 P1/P2 项目没有改动（P1 随后在 §6 落地）。
+三个 P0 均已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。上面的 §1–§4 保留调研时的缺口和优先级，本节记录实际口径；P0 落地时 P1/P2 项目没有改动（P1 随后在 §6 落地，P2 在 §7 落地）。
 
 ### 5.1 外层多起点与每次成功后的容器调整
 
@@ -263,8 +265,8 @@ $n=9..15$ 的命中数仍为 1，只是命中实例从 n9i 换成 n9s；n9i、n1
 ## 6. P1 落地（2026-12-18）
 
 两项 P1 已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`。本次只实现 P1：
-P2 的 Hager–Zhang 线搜索（当前 L-BFGS 仍用 Armijo 回溯）、独立 RSA 多起点和独立的邻接表
-维护策略仍按 §1 列为后续工作。细阶段的“表外重叠重建邻接表”已作为邻接表安全性检查落地。
+P2 的 Hager–Zhang 线搜索、独立 RSA 多起点和基于位移的邻接表维护在 §7 落地；P1 版本中
+L-BFGS 仍用 Armijo 回溯，细阶段的“表外重叠重建邻接表”已作为邻接表安全性检查落地。
 
 ### 6.1 L-BFGS 化的 SUMT 与邻接表
 
@@ -330,3 +332,89 @@ P2 的 Hager–Zhang 线搜索（当前 L-BFGS 仍用 Armijo 回溯）、独立 
   其中 n7i/n8i 的 direct 单次结果恢复到官方 $10^{-10}$ 精度；n9i/n9s 仍受随机轨迹/盆地影响，
   平均差距并非单调改善（0.1261→0.2898 pp），需更大规模同种子配对验证。大 $n$ 子集
   （`n41s/n50s/n50i/n100s/n100i`，timeout 10 s）5/5 可行，总分 4.8130，无异常耗时。
+
+## 7. P2 落地（2026-12-20）
+
+两项 P2 已写入 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp`，新增参数都在
+`common::Params` 中，并提供默认开启的开关用于同种子 A/B 消融。旧机制在开关关闭时保持原路径。
+
+### 7.1 Hager–Zhang 线搜索
+
+- 新增 `linesearch::hagerZhang`：给定 $x$、下降方向 $d$、$f_0=f(x)$、$\lambda_0=g_0^\top d<0$，
+  求步长 $\alpha>0$ 满足 Hager–Zhang（2005）近似 Wolfe 条件
+  $$f(x+\alpha d)\le f_0+\varepsilon_k+\delta\alpha\lambda_0,\qquad
+  \sigma\lambda_0\le g(x+\alpha d)^\top d\le(2\delta-1)\lambda_0.$$
+  默认 $\delta=0.1$、$\sigma=0.9$。未括住极小值的试探按 $\lambda$ 割线估计扩张（单步倍率上限
+  `hzExpandFactor=5.0`）；已括住的区间用带保护的 cubic Hermite 插值缩小；无效试探（如 SUMT 中
+  $s\le0$）作为上界处理。求值预算 `hzMaxEvals=40` 耗尽时返回预算内满足充分下降的最佳点。
+- 充分下降的容差取 $\varepsilon_k=8\varepsilon_{\text{machine}}\lvert f_0\rvert$。在病态接触面上目标值
+  已到 ULP 级平台时，严格的浮点比较会拒绝所有试探并耗尽线搜索预算；该容差让线搜索继续推进，
+  最终收敛由 L-BFGS 的梯度容差控制。探针对照（n=6..32 的固定布局深精修）中，多数行搜索只需
+  1–2 次求值，深精修时间相对 Armijo 明显下降；非凸路径可能落到略有不同的局部极小（例如
+  n15s/n32s/n32i），这是不同线搜索步长导致的正常分歧。
+- `energy::minimizeOverlap`（固定尺度能量）与 `fit::minimizeAugmentedLbfgs`（SUMT）共用该线搜索；
+  `fit::minimizeAugmented`（旧稠密 LM 路径）不变。`useHagerZhangLineSearch=false` 时两个 L-BFGS
+  回到原有 Armijo 回溯，便于 A/B。
+
+### 7.2 基于位移的邻接表维护
+
+- 共享状态 `common::NeighborState` 由 `initNeighborState` / `rebuildNeighborState` /
+  `ensureNeighborState` 维护。建表时 cutoff 为 $C=\texttt{dCut}\cdot s_{\text{build}}$，只保留
+  $j<i$ 且距离小于 $C$ 的圆对。设此后任一圆心的最大位移为 $D$，当前尺度为 $s$；被省略的圆对
+  原距离不小于 $C$，移动后距离不小于 $C-2D$，而可能重叠的最大距离为
+  $(a_i+a_j)s\le2\,\text{maxRadius}\cdot s$（`maxRadius` $=\max_i a_i\le1$）。因此只要
+  $$2D\le\texttt{fraction}\cdot\underbrace{(C-2\,\text{maxRadius}\cdot s)}_{\text{slack}}$$
+  就不会漏掉任何重叠圆对；当 slack 不再为正或位移超过该阈值时，在**当前求值点之前**重建邻接表
+  （圆心位移和 SUMT 中 $s$ 增大都会触发），使每次能量/梯度求值都与全圆对目标一致。重建次数达到
+  上限后切换为全圆对求值。`useNeighborMaintenance=false` 可关闭该守卫以对照 P1 的静态邻接表。
+- 机制 B：`energy::minimizeOverlapTwoStage` 在粗阶段后建立 `NeighborState`，细阶段 L-BFGS 使用
+  带维护的邻接表；`twoStageAdjRebuildLimit=2`、`twoStageAdjMarginFraction=0.5`。细阶段后仍用
+  `overlapEnergy` 全量复核，表外重叠时重建/重试，预算用尽后回退全圆对，并保留不超过粗阶段
+  能量的回退。
+- SUMT 细阶段：`fit::minimizeAugmentedRound` 每个罚因子轮次用 `sumtDCut=4.0` 初始化
+  `NeighborState`，沿用 `sumtAdjRebuildLimit=2` 并新增 `sumtAdjMarginFraction=0.5`；每轮结束
+  仍做全量 `augmentedHalfValueAndGradient` 复核，表外重叠时清空 L-BFGS 历史并重建/重试，最后
+  回退全圆对 L-BFGS。
+
+### 7.3 RSA / 随机装填多起点
+
+- 密度换算：`geom::densityScale` 按 $\phi=\pi s^2\sum_i a_i^2$ 计算
+  $s_0=\sqrt{\phi_0/(\pi\sum_i a_i^2)}$（并截到 `geom::scaleUpperBound`），不使用论文 2 的
+  $R_0=\sqrt{N/0.85}$。
+- `geom::rsaLayout` 实现固定尺度 RSA：按半径从大到小随机采样圆心，要求落在四面墙内且与已放置
+  圆保持净空，任一圆尝试 `rsaAttemptsPerCircle=64` 次仍失败则本次试验失败；`basin::rsaStartLayout`
+  在失败时按 `rsaShrinkFactor=0.85` 降低尺度重试，最多 `rsaMaxTrials=6` 次，默认目标密度
+  `rsaDensity=0.65`。这类放置只需毫秒级，但高密度目标通常需要 1–2 次缩尺才会成功。
+- `geom::randomPackingLayout` 在目标密度 `randomPackDensity=0.75` 的尺度下，于合法墙边矩形内
+  均匀采样允许重叠的圆心（论文 2 的 RandomPacking 口径）。`basin::randomPackStartLayout` 先用
+  固定尺度 L-BFGS（`randomPackLocalIter=30` 次，使用新的 HZ 线搜索）松弛重叠，再用 `capScale`
+  收紧为可行起点；探针中 n=5..100 的松弛后 `cap/s0` 约 0.83–0.94。
+- 接入 `basin::hop`：初始行布局压密后额外生成 `rsaInitCandidates=1` 个密度起点；主循环重启时
+  以 `rsaRestartProb=0.5` 用密度起点替换 `restartLayout(0.9*best.s)`，两种模式按请求计数交替
+  （先 RSA、再随机装填）；RSA/随机装填失败时回退原有 `restartLayout`。所有候选仍走
+  `compact -> 浅精修 -> verify -> updateBest`，不绕过可行性安全门。
+- 新增参数：`useRsaInit`、`rsaDensity`、`rsaShrinkFactor`、`rsaMaxTrials`、
+  `rsaAttemptsPerCircle`、`randomPackDensity`、`randomPackLocalIter`、`rsaInitCandidates`、
+  `rsaRestartProb`。
+
+### 7.4 冒烟测试（单种子，非统计验收）
+
+源码以 `g++ 13.2.0 -std=c++17 -O2 -Wall -Wextra` 编译无新增告警。运行前将
+`D:\mingw64\bin` 置于 `PATH` 最前。
+
+- **等级 0 回归**：seed `108749336`，`--levels 0 --repeat 5 --no-gate --jobs 4`，
+  4 个实例共 20/20 次可行且全部命中，最大相对差距约 $4.8\times 10^{-11}$。
+- **等级 1 配对小面板**：`n7i/n8i/n9s/n9i`，seed `502523406`，`--repeat 3 --jobs 4`。
+  P2 版逐次命中 **8/12**、平均相对差距 **0.0575 pp**；改动前 P1 版同种子为
+  5/12 命中、0.0713 pp（n7i 1/3→3/3、n8i 2/3→3/3、n9i 2/3→2/3、n9s 均 0/3；
+  n9s 的平均差距由 0.1641 pp 升到约 0.23 pp，单面板样本很小，不能据此断言逐实例单调改善）。
+- **大 $n$ 尾部**：`n41s/n50s/n50i/n99s/n100i`，seed `108749336`，`--levels 2 --timeout 10
+  --repeat 1 --jobs 3`：P2 版 5/5 可行、总分 4.8234，P1 版同实例 5/5 可行、总分 4.8109，
+  5 个实例的 `found` 均不劣于 P1 版。
+- **固定布局深精修探针**：n=6..32 的 s/i 布局上用 HZ 线搜索做深 SUMT，绝大多数行搜索为
+  1–2 次目标求值；`hzDelta/hzSigma` 与 `valueEps` 的修复前后对照显示，去掉 ULP 级容差时
+  近收敛处会出现大量 40 次求值耗尽回退，补齐后消失。
+
+P2 三个机制的同种子消融实验设计、面板、统计口径与判定规则见
+[alg1-p2-ablation-plan.md](alg1-p2-ablation-plan.md)，执行结果与判定见
+[alg1-p2-ablation-results.md](alg1-p2-ablation-results.md)。

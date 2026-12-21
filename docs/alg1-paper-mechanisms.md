@@ -127,6 +127,10 @@ $$
 4. 5% 的 $s$ 信赖域只在**重叠能量 > 1e-10**（即可行性还差得远）时生效，收敛后期放开为 50% 上限；
 5. `reportSink` 由 `1e-12` 降到 `1e-13`。
 
+> P1/P2 说明：`useSumtLbfgs = true` 的默认路径改用 L-BFGS 求解 SUMT，P2 起使用 Hager–Zhang
+> 近似 Wolfe 线搜索与按位移维护的邻接表，见 [alg1-large-n.md §6–§7](alg1-large-n.md#6-p1-落地2026-12-18)；
+> 上面的稠密 LM 路径仍在 `useSumtLbfgs = false` 时保留。
+
 当前 LM 子问题的步骤如下。`mu` 由外层初始化为 $10^{-4}$，在相邻罚因子轮之间保留。
 
 ~~~text
@@ -242,7 +246,8 @@ TPLocalOptimization(X, R):
 - A 的 `fit::exactPolish` 仍使用原来的全圆对稠密 LM；`exactMaxCircles = 40` 的限制也未改动。
   B 优化的是论文 §3.2 原本对应的固定容器 $E_R$ 局部优化器，而不是 SUMT 的稠密线性代数。
 - 邻接表在第二阶段固定；论文也承认"后期邻居通常不再变化"没有证明，所以最后仍用全量能量与
-  `capScale`/`verify` 复核。
+  `capScale`/`verify` 复核。P2（2026-12-20）起细阶段按圆心位移/几何余量在求值前重建邻接表，
+  并与 SUMT 共用 Hager–Zhang 线搜索，见 [alg1-large-n.md §7](alg1-large-n.md#7-p2-落地2026-12-20)。
 
 ### 2.4 风险
 
@@ -536,8 +541,8 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 
 | 机制 | 论文组件 | 我们的对应物 | 缺口 |
 | --- | --- | --- | --- |
-| A | `Local_Optimization`（L-BFGS，1e-13）+ 算法 5 | `fit::minimizeAugmented` [cpp:1694](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1694)；`fit::exactPolish` [cpp:1908](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L1908) | 已实现；线性代数仍为稠密 LM |
-| B | `TPLocalOptimization` 两阶段 | `energy::minimizeOverlapTwoStage` [cpp:572](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L572)；`basin::thresholdSearchAtScale` 的 `localMinimize` [cpp:2442](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2442) | 已实现；触发于 $n\ge32$，作用于固定尺度能量局部优化 |
+| A | `Local_Optimization`（L-BFGS，1e-13）+ 算法 5 | `fit::minimizeAugmented`；`fit::minimizeAugmentedLbfgs` / `exactPolish`；P2 `linesearch::hagerZhang` | 已实现；默认 L-BFGS 路径（HZ 线搜索 + 邻接表维护）见 [alg1-large-n.md §6–§7](alg1-large-n.md#6-p1-落地2026-12-18)，稠密 LM 路径保留 |
+| B | `TPLocalOptimization` 两阶段 | `energy::minimizeOverlapTwoStage`；`basin::thresholdSearchAtScale` 的 `localMinimize`；P2 `common::NeighborState` | 已实现；触发于 $n\ge32$，作用于固定尺度能量局部优化；P2 按位移维护邻接表 |
 | C | 算法 4 阈值接受 | `energy::overlapEnergy` [cpp:429](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L429)；`energy::minimizeOverlap` [cpp:443](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L443)；`basin::fullEnergySearch` [cpp:2521](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2521)；主循环接受分支 [cpp:2706](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2706)；主循环 C 时间片 [cpp:2766](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2766) | 探针版 + 完整版 + 主循环时间片均已实现 |
 | D | 算法 3 SRP | `energy::sequentialRandomPerturb` [cpp:607](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L607)；`basin::thresholdSearchAtScale` 的 URP/SRP 选择 [cpp:2474-2501](../PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp#L2474-L2501) | 已实现；SRP 在完整 C 的尾段/时间片中启用 |
 | E | 空隙 + 跳移/交换/移位 | `geom::jumpToGap`；`moves::selectNonOverlappingVoids` / `computeSlackness` / `applyBatchJump` / `jumpIntoVoid` / `swapCircles` / `cyclicShift` | 已实现（2026-12-14；2026-12-17 补 V2、χ、分类、批量、双跳）；主循环 gap 分支使用 |
@@ -594,7 +599,7 @@ SRP(X, n, eta, Imax, m, sigma, beta):
 | --- | --- |
 | 密度斜坡初始化 $p\leftarrow p+10^{-3}\mathrm{rand}$（论文1 第一阶段） | 我们已有台球生长压密，二者功能重叠 |
 | MBH 单调盆地跳跃（论文2 §3.3） | 与现有 `hop` 结构相同，且论文的 DTS 是它的放宽版 |
-| RSA 初始化、密度估计 $R_0=\sqrt{N/0.85}$ | 对等级 0/1 影响有限；大 $n$ 多起点候选见 [alg1-large-n.md](alg1-large-n.md) |
+| RSA 初始化、密度估计 $R_0=\sqrt{N/0.85}$ | 已作为 P2 多起点补充落地（单位平方密度换算 $s_0=\sqrt{\phi_0/(\pi\sum a_i^2)}$），见 [alg1-large-n.md §7.3](alg1-large-n.md#73-rsa--随机装填多起点)；圆形等圆公式本身仍未照搬 |
 | 反演等精确几何技巧（论文3） | 仅用于空隙半径的数值稳定性，可在实现空隙枚举时按需取用 |
 
 ---
