@@ -28,14 +28,14 @@
 - **相对差距**：
 
   $$
-  r=\frac{\max(0,\ \text{found}-\text{known\_best})}{\text{known\_best}}.
+  r=\frac{\max(0,\ \text{found}-\text{knownBest})}{\text{knownBest}}.
   $$
 
   `known_best` 取 `Data/0.Baseline.txt` 中的值；所有版本使用同一参考值。它是比较基准，不保证是数学上的真实最优值。
 - **单次命中**：该次运行可行，且
 
   $$
-  \text{found}\le \text{known\_best}+10^{-10}.
+  \text{found}\le \text{knownBest}+10^{-10}.
   $$
 
 - **单次样本**与**实例级最好成绩**必须分开记录：前者是全部 $K$ 次运行都计入的平均/中位/最差差距与命中率；后者是同一实例 $K$ 次中的最好结果。npbench 报告的 `total_score` 按实例最好结果计算，会饱和，不能作为唯一指标。

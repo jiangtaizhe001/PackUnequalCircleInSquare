@@ -193,7 +193,7 @@ P2 已在 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp` 中落�
 的统计口径：
 
 - **可行**：`run.log` 的违约列（圆数差、重叠量）全为 0；
-- **相对差距**：$r=\max(0,\text{found}-\text{known\_best})/\text{known\_best}$，以百分点（pp）
+- **相对差距**：$r=\max(0,\text{found}-\text{knownBest})/\text{knownBest}$，以百分点（pp）
   报告，$1\ \text{pp}=10^{-2}$ 相对差距（即 100 倍相对比例）；同时保留无截断的有符号差作为
   诊断；
 - **单次命中**：可行且 `found <= known_best + 1e-10`；

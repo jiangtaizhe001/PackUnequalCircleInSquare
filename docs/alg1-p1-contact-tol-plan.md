@@ -161,7 +161,7 @@ L-BFGS 的精度 near-miss 已修复（最新运行中的命中均达到 $10^{-1
 沿用 P0 消融口径：
 
 - 可行：`run.log` 违约列全为 0；
-- 相对差距 $r=\max(0,\text{found}-\text{known\_best})/\text{known\_best}$；
+- 相对差距 $r=\max(0,\text{found}-\text{knownBest})/\text{knownBest}$；
 - 单次命中：可行且 `found <= known_best + 1e-10`；
 - 报告单次命中率、平均/中位/P90/最差差距，以及实例级 best-of-K 命中数与总分；
 - 配对比较以 `(实例, 种子)` 为单位，实例聚类 bootstrap 95% CI（方法同

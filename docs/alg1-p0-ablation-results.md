@@ -22,7 +22,7 @@
 
 ## 3. 各版本原始指标
 
-相对差距 $r=\max(0,\mathrm{found}-\mathrm{known\_best})/\mathrm{known\_best}$，下文差距一律以**百分点 pp** 表示（$100r$）。baseline 的 `known_best` 只有约 10 位小数，处于命中门限内的运行可能有约 $10^{-11}$ 量级的正舍入差；因此 L0 显示为 0.0000 pp，实际均值约 $2\times10^{-10}$ pp，不影响结论。命中定义为可行且 `found <= known_best + 1e-10`。
+相对差距 $r=\max(0,\mathrm{found}-\mathrm{knownBest})/\mathrm{knownBest}$，下文差距一律以**百分点 pp** 表示（$100r$）。baseline 的 `known_best` 只有约 10 位小数，处于命中门限内的运行可能有约 $10^{-11}$ 量级的正舍入差；因此 L0 显示为 0.0000 pp，实际均值约 $2\times10^{-10}$ pp，不影响结论。命中定义为可行且 `found <= known_best + 1e-10`。
 
 ### 3.1 L1 主面板（18 个实例，每版本 180 次）
 
