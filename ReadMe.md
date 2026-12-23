@@ -1,6 +1,56 @@
-# NPBenchmark-SDK
+# PackUnequalCircleInSquare
 
-NP 难组合优化问题算法 SDK 与测试数据集.
+本项目是 [NPBenchmark-SDK](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK) 的 **PackUnequalCircleInSquare（不等圆方形容器装箱）** 问题求解器实现与研究分支：在保持 SDK 接口、数据格式、测试模板和提交规范兼容的前提下，为 `PackUnequalCircleInSquare/Src/PackUnequalCircleInSquare.cpp` 提供完整的 C++17 求解器实现、算法设计文档、大规模实例机制、消融实验脚本与最终测评记录。
+
+## 项目简介
+
+### 问题定义
+
+给定 $N$ 个半径不同的圆 $r_1,\dots,r_N$，将它们无重叠地放入一个以原点为中心的方形容器内，使方形容器的边长 $L$ 最小。求解器在归一化单位正方形模型中工作：令 $r_{\max}=\max_i r_i$、$a_i=r_i/r_{\max}$，用公共尺度 $s$ 表示模拟半径 $a_i s$，最大化 $s$ 等价于最小化 $L=r_{\max}/s$，随后将圆心换算回真实坐标并通过可行性复核。该问题是一个非凸、多盆地的连续装箱优化问题，规模可达 $N=100$。
+
+### 求解方法
+
+求解器采用“几何压密 + 多起点盆地跳跃 + 离散拓扑重排 + 能量阈值搜索 + 高精度数值精修”的混合元启发式框架：
+
+- **台球碰撞压密**：以事件驱动的圆-圆/圆-墙碰撞模拟在固定容器内推动半径增长，快速得到当前盆地的刚性布局，并使用运动包围盒筛选加速事件检测；
+- **盆地跳跃与扰动**：在主循环中交替使用尺度缩小、随机扰动、空隙跳移、圆交换和循环移位改变接触拓扑，按能量探针阈值接受候选；
+- **空隙离散算子**：基于接触图解析求三圆/两圆一墙/一圆两墙相切 void，构造 $V_1/V_2$ 候选集，按松散度 $\chi$ 与源/目的分类批量或双次跳入；
+- **固定尺度能量搜索（DTS）**：在固定容器中最小化重叠能量，允许中间不可行解，以 URP/SRP 扰动、动态阈值接受和自适应迭代预算跨过局部能垒；
+- **两阶段 L-BFGS 与邻接表**：粗阶段全圆对、细阶段 $d_{\mathrm{cut}}=4s$ 邻接表，并按圆心位移/尺度增长维护邻接表，超过重建上限回退全圆对；线搜索默认采用 Hager–Zhang 近似 Wolfe 方法；
+- **SUMT + 接触方程精修**：用 $1/(\lambda s^2)+E$ 罚函数序列压缩容器，再由定尺度接触方程 Newton 与 `capScale` 收紧，使报告结果达到官方 $10^{-10}$ 精度门限；
+- **多起点**：支持单行布局、随机重启、RSA 序贯吸附与随机装填等独立密度起点。
+
+当前默认配置经过 P2 消融实验与独立种子验证（`V_FULL`，Hager–Zhang 线搜索、位移维护邻接表、RSA/随机装填多起点三项均开启），在完整 192 个算例上全部可行，详见下文[最终测评结果](#最终测评结果)及 [P2 消融结果](docs/alg1-p2-ablation-results.md)。
+
+### 目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `PackUnequalCircleInSquare/Src/` | 求解器实现（`PackUnequalCircleInSquare.cpp`）、SDK 头文件与测试模板 |
+| `PackUnequalCircleInSquare/Data/` | 算例定义、基准最优值与等级/时限配置 |
+| `docs/` | 算法设计、精修流程、大规模机制、P0/P1/P2 消融计划与结果，以及最终测评记录 `final_run.log` / `final_run.csv` |
+| `docs/alg1-p2-ablation-data/scripts/` | P2 消融实验的变体构建、离线探针、阶段运行与分析脚本 |
+| `tools/` | 本地编译、批量测试与结果汇总工具 `npbench.py` 及实验分析脚本，详见 [tools/ 工具介绍](#tools-工具介绍) |
+| `Results/` | 本地测试生成的 JSON/CSV 日志（通常被 `.gitignore` 忽略） |
+| `Build/` | SDK 提供的 Visual Studio 2019 工程配置 |
+| `MaxNumber/` | SDK 自带的热身示例问题 |
+
+### 快速开始
+
+在仓库根目录执行（Windows 下需先把 MinGW `g++` 所在目录加入 `PATH`，例如 `D:\mingw64\bin`）：
+
+```powershell
+# 编译 PackUnequalCircleInSquare 求解器（生成 PackUnequalCircleInSquare/pucs.exe）
+python tools/npbench.py build PackUnequalCircleInSquare --force
+
+# 等级 0 本地冒烟测试
+python tools/npbench.py run PackUnequalCircleInSquare --levels 0 --repeat 5 --seed 108749336 --no-gate --jobs 3
+
+# 重跑 P2 消融实验主流程（阶段 0–3，可选）
+python docs/alg1-p2-ablation-data/scripts/run_all_stages.py --jobs 3 --fresh
+```
+
+算法详细设计与实现参数见下方“PackUnequalCircleInSquare 当前求解器实现”及 [docs/](docs/) 中的各专题文档。
 
 
 ## 问题列表
@@ -8,22 +58,7 @@ NP 难组合优化问题算法 SDK 与测试数据集.
 | 问题名称                         | 文件夹                                                                                                                           | 备注                          |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | 最大数问题                       | [MaxNumber](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/MaxNumber)                                           | 热身题, 仅用于熟悉 SDK 的使用 |
-| 图着色问题                       | [GraphColoring](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/GraphColoring)                                   |                               |
-| 拉丁方补全问题                   | [LatinSquareCompletion](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/LatinSquareCompletion)                   |                               |
-| 中心选址问题                     | [PCenter](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/PCenter)                                               | 包含更复杂的 SDK 使用示例     |
-| 单位成本集合覆盖问题             | [UnicostSetCovering](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/UnicostSetCovering)                         | 包含更复杂的 SDK 使用示例     |
-| 多层几何最短路问题               | MultiLayerGeoShortestPath                                                                                                        |                               |
-| 路由与波长分配问题               | [RoutingAndWavelengthAssignment](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/RoutingAndWavelengthAssignment) |                               |
-| 二维网格多智能体路径规划问题     | [MultiAgentPathFinding2d](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/MultiAgentPathFinding2d)               |                               |
-| 二维平面上带时间窗的车辆路由问题 | VRPTW2d                                                                                                                          |                               |
-| 柔性作业车间调度问题             | [FlexibleJobshopScheduling](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/FlexibleJobshopScheduling)           |                               |
-| 有向无环图任务调度问题           | TaskGraphScheduling                                                                                                              |                               |
-| 矩形条带装箱问题                 | [RectStripPacking](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/RectStripPacking)                             |                               |
-| 矩形多箱切割问题                 | RectMultiBoxCutting                                                                                                              |                               |
-| 二维异形多箱装箱问题             | IrregularMultiBoxPacking                                                                                                         |                               |
 | 不等圆方形容器装箱问题           | [PackUnequalCircleInSquare](https://gitlink.org.cn/hust-smart-lab/NPBenchmark-SDK/tree/main/PackUnequalCircleInSquare)           |                               |
-| 二维连接体矩形容器装箱问题       | PackBallStickModelInRect                                                                                                         |                               |
-| 布尔表达式可满足性问题           | Satisfiability                                                                                                                   |                               |
 
 ## PackUnequalCircleInSquare 当前求解器实现
 
@@ -139,6 +174,88 @@ $$
 - 内部随机性全部来自传入的 `seed` 初始化的 `common::Rng`，同一版本/种子可复现；
 - 核心操作为 $O(n^2)$ 的 `capScale` 与全圆对能量；两阶段/SUMT 的邻接表在正常阶段把每次求值
   降为 $O(n+\text{邻接边})$，最坏情况仍能回退全圆对；台球压密用运动包围盒筛选减少候选圆对。
+
+### 最终测评结果
+
+以下为当前默认配置（P2 `V_FULL`，三项 P2 开关均为 `true`）在完整 192 个算例上的最终测评结果。
+运行配置：seed `9982`、`--jobs 3`、`--no-gate`、各算例使用 `Data/0.Baseline.txt` 默认时限、
+每个算例重复 5 次，共 960 次运行。原始记录见
+[`docs/final_run.log`](docs/final_run.log) 与
+[`docs/final_run.csv`](docs/final_run.csv)（运行时间 2026-12-23）。
+
+- **可行性**：960/960 次运行可行（192/192 个实例均求得可行解）；
+- **最佳结果相对差距**（每个实例 5 次中最好结果相对 `known_best`）：所有实例平均
+  `2.2839 pp`、中位 `2.3627 pp`、最差 `3.5522 pp`；
+- **单次命中**（可行且 `found <= known_best + 1e-10`）：全程 41/960 次；
+- **npbench practical 得分**（按实例 5 次取优、`sum exp(-r)`）：`187.6712 / 192`。
+
+| 等级 | 实例数 | 运行次数 | 可行 | 逐次命中 | 5 次取优命中实例 | 最佳差距均值 | 最佳差距中位 | 最佳差距最差 | 得分 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 等级 0（n=5,6） | 4 | 20 | 20/20 | 20/20（100%） | 4/4 | 0.0000 pp | 0.0000 pp | 0.0000 pp | 4.0000 / 4 |
+| 等级 1（n=7..15） | 18 | 90 | 90/90 | 21/90（23.33%） | 6/18 | 0.5314 pp | 0.4808 pp | 1.4635 pp | 17.9048 / 18 |
+| 等级 2（n=16..100） | 170 | 850 | 850/850 | 0/850（0%） | 0/170 | 2.5232 pp | 2.4329 pp | 3.5522 pp | 165.7664 / 170 |
+| **合计** | **192** | **960** | **960/960** | **41/960** | **10/192** | **2.2839 pp** | **2.3627 pp** | **3.5522 pp** | **187.6712 / 192** |
+
+> 说明：本次完整测评使用 `--no-gate`，因此三个等级均被执行。若按 SDK 默认等级门控运行，
+> 等级 0 的 20/20 命中满足要求，但等级 1 的 21/90 低于基准表要求的 36/90 累计命中数，
+> 后续等级会被跳过。相对差距定义为
+> $\max(0,\text{found}-\text{known\_best})/\text{known\_best}$；表中等级差距统计以每个实例
+> 5 次取优后的最好结果计算。
+
+### 参考文献
+
+- [1] X. Lai, J.-K. Hao, R. Xiao, and F. Glover, “Perturbation-Based Thresholding Search for Packing Equal Circles and Spheres,” INFORMS Journal on Computing, vol. 35, no. 4, pp. 725–746, 2023, doi: 10.1287/ijoc.2023.1290.
+- [2] X. Lai, J.-K. Hao, D. Yue, Z. Lü, and Z.-H. Fu, “Iterated dynamic thresholding search for packing equal circles into a circular container,” European Journal of Operational Research, vol. 299, no. 1, pp. 137–153, May 2022, doi: 10.1016/j.ejor.2021.08.044.
+- [3] E. Specht, “A precise algorithm to detect voids in polydisperse circle packings,” Proceedings of the Royal Society A: Mathematical, Physical and Engineering Sciences, vol. 471, no. 2182, p. 20150421, Oct. 2015, doi: 10.1098/rspa.2015.0421.
+- [4] http://www.packomania.com
+
+
+## tools/ 工具介绍
+
+`tools/` 目录提供本地编译、批量测试与结果汇总工具，主要入口是 `tools/npbench.py`。该脚本仅依赖 Python 3.8+ 标准库，用于在不提交评测的情况下复现官方 `testAll` 流程：编译 → 逐算例运行 → 解析 `run.log` → 按评分规则汇总。
+
+### npbench.py 常用命令
+
+```powershell
+# 在仓库根目录执行
+python tools/npbench.py list                 # 查看可测试的问题、算例数与总时间上限
+python tools/npbench.py build PackUnequalCircleInSquare --force   # 编译 Src/ 源码生成 pucs.exe
+python tools/npbench.py run PackUnequalCircleInSquare --levels 0 --repeat 1 --seed 108749336 --no-gate --jobs 3
+python tools/npbench.py report PackUnequalCircleInSquare        # 只解析已有 run.log，不重新运行
+python tools/npbench.py bench PackUnequalCircleInSquare --force # 编译并按 Baseline 完整运行
+python tools/npbench.py clean PackUnequalCircleInSquare         # 删除编译产物与日志目录
+```
+
+| 命令/参数 | 说明 |
+| --- | --- |
+| `list` | 自动发现具有 `Src/` 与 `Data/0.Baseline.txt` 的问题 |
+| `build` | 使用 `g++`/`clang++` 编译 `Src/` 下全部 `*.cpp *.cc *.c *.cxx`，产出 `<问题>/<exe>.exe` |
+| `run` / `bench` | 按 `Data/0.Baseline.txt` 逐算例、逐重复运行并输出 JSON/CSV 汇总；`bench` = `build` + `run` |
+| `report` | 解析 `Submission/<exe>/run.log` 并重新生成报告（也用于归档日志复盘） |
+| `clean` | 清理可执行文件、日志目录与对应提交记录 |
+| `--exe NAME` | 指定可执行文件名及日志目录 `Submission/NAME/run.log`（默认 `pucs`） |
+| `--repeat N` / `--timeout S` | 覆盖基准表中的重复次数或单次时限，便于快速冒烟 |
+| `--filter REGEX` / `--levels 0,2` | 按实例名正则或难度等级筛选算例 |
+| `--seed N` | 固定基准随机种子并打印派生种子，保证同种子可复现 |
+| `--jobs N` | 并行运行的算例进程数；`PackUnequalCircleInSquare` 的 Tester 已加跨进程日志锁 |
+| `--no-gate` | 关闭“某等级未达标则跳过后续等级”的官方门控模拟，跑完指定范围 |
+| `--score-mode practical\|readme` | 选择得分公式：默认 `practical` 使用 $e^{-tr}$；`readme` 严格按 README 公式输出 |
+| `--cxx/--std/--flags/--extra-src` | 指定编译器、标准、编译参数及额外源码/头文件目录 |
+| `--dry-run` | 只打印将执行的命令行，不实际运行 |
+
+- 运行日志写入 `PackUnequalCircleInSquare/Submission/<exe>/run.log`（每次运行前旧日志会备份为 `run.log.prev`，`--keep-log` 可保留追加）；
+- 汇总结果写入 `Results/PackUnequalCircleInSquare/<exe>-<时间戳>.json` 与同名 `.csv`，包含逐实例可行次数、最好结果、差距、得分与平均耗时；
+- 单算例模式为 `<exe> <secTimeout> <seed> <instanceName> <bestKnown> < Data/<instanceName>`，退出码与超时状态用于判定运行是否有效。
+
+### 其他工具
+
+| 文件 | 作用 |
+| --- | --- |
+| `tools/README.md` | `npbench.py` 与实验脚本的详细说明 |
+| `tools/run_lab1.bat` / `tools/run_lab1-AC.bat` | P0 消融实验的批量运行入口（依赖本地 `lab1-*` 分支） |
+| `tools/analyze_lab1.py` / `tools/analyze_ac.py` | 读取归档的 P0 日志，生成分层/配对分析表与聚类 bootstrap 结果（需要 `numpy`、`pandas`） |
+
+> P2 消融实验脚本位于 `docs/alg1-p2-ablation-data/scripts/`，包括离线探针、变体构建、阶段运行与分析工具，常用入口见上文“快速开始”中的 `run_all_stages.py`。
 
 
 ## 提交要求
