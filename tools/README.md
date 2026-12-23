@@ -69,7 +69,7 @@ level  instance  runs  feasible  found  known  gap  score   ms
 2. **`--jobs > 1`**：多个进程会同时追加同一个 `run.log`。`PackUnequalCircleInSquare` 的 Tester 已用跨进程文件锁
    （Windows `LockFileEx`，POSIX `flock`）把整行格式化、定位到文件尾和写入串行化，因此该问题可以安全地
    使用 `--jobs > 1`。其他问题的通用 Tester 若未做同类保护，仍建议 `--jobs 1`，或让每个分片使用独立的
-   可执行文件与日志（`run_fulltest.py --jobs` 采用后者）。
+   可执行文件与日志。
 
 ## alg1 P0 消融实验（lab1）
 
@@ -121,40 +121,3 @@ PROBLEM_REGISTRY = {
 - `obj_col/time_col/viol_cols`：当日志列顺序与模板不同时调整；
 - `flags/std`：为该问题固定的编译选项；
 - 提交源码放在别处时，用 `build --extra-src <目录>` 一并编译（该目录也会加入 `-I`）。
-
-
-## 评测入口脚本
-
-在两个入口脚本之上还有一层流程封装，规范见 `docs/testinfo.md`；流程实现在
-`tools/eval_common.py`（`run_quicktest()` / `run_fulltest()`），入口脚本只做参数解析。
-
-| 脚本 | 用途 | 运行方式 |
-| --- | --- | --- |
-| `run_quicktest.py` | 快速评测：n=5,6,7 / 50 / 100（10 算例，约 18 min） | 前台，直接跑完 |
-| `run_moretest.py` | 更多的评测：5≤n≤10 / 50,60,70 / 90,100（22 算例，约 43 min） | 前台，直接跑完 |
-| `run_fulltest.py` | 全量评测：按 `Data/0.Baseline.txt` 完整扫描（960 次，约 46 h） | 前台阻塞，后台由调用方挂 |
-
-```powershell
-python tools/run_quicktest.py                      # 三个分类全跑（约 18 min）
-python tools/run_quicktest.py --categories small    # 只跑小数据
-python tools/run_moretest.py --categories medium    # 更多的评测，只跑中等数据
-python tools/run_fulltest.py --levels 0 --repeat 1 --timeout 2   # 冒烟
-
-# 全量评测挂后台（关闭终端/对话不影响）
-New-Item -ItemType Directory -Force logs | Out-Null
-$p = Start-Process -FilePath python -ArgumentList 'tools\run_fulltest.py' `
-     -WorkingDirectory (Get-Location) -WindowStyle Hidden `
-     -RedirectStandardOutput 'logs\fulltest.log' -RedirectStandardError 'logs\fulltest.err' `
-     -PassThru
-$p.Id
-```
-
-产出统一放在 `Test/<kind>_YYMMDDHHMM/`（`kind` 为 `quicktest` 或 `fulltest`）：
-
-| 文件 | 内容 |
-| --- | --- |
-| `report.md` | 测试信息、总体结果、分类/等级汇总、算例明细、与上次同类测试的对比 |
-| `data.csv` | 原始数据：`level, category, instance, runs, feasible_runs, known_best, found, gap, relative_gap, score, avg_ms, errors` |
-
-`npbench.py` 仍然是唯一负责「编译 / 跑单算例 / 解析 run.log / 评分 / 写 `Results/`」的组件，
-`eval_common.py` 只补充分组、`Test/` 打包与对比渲染。
